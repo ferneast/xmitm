@@ -1,0 +1,31 @@
+[package]
+name = "xmitm"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "Sans-IO TLS interception engine for HTTPS debugging proxies"
+repository = "https://github.com/ferneast/xmitm"
+publish = false
+
+[lib]
+name = "xmitm"
+# staticlib alone: with `lib` beside it cargo skips LTO, and the archive grows from
+# about 12 MB to 34 MB. The tests are unit tests and need no rlib.
+crate-type = ["staticlib"]
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
+rustls-platform-verifier = "0.7"
+httparse = "1.10"
+# Already in the tree through rcgen; named here for the certificate validity dates.
+time = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Unwind, so that a panic inside one connection becomes that connection's error at
+# the C boundary (every exported function catches it) instead of ending the process.
+panic = "unwind"
+strip = true
