@@ -1,9 +1,9 @@
 [package]
 name = "xmitm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-2-Clause"
-description = "Sans-IO TLS interception engine for HTTPS debugging proxies"
+description = "A TLS-intercepting proxy for HTTPS debugging"
 repository = "https://github.com/ferneast/xmitm"
 publish = false
 
@@ -20,10 +20,15 @@ rustls-platform-verifier = "0.7"
 httparse = "1.10"
 # Already in the tree through rcgen; named here for the certificate validity dates.
 time = { version = "0.3", default-features = false }
-# The proxy's runtime: one current_thread runtime on a thread of its own.
+# The proxy's runtime: a multi-thread runtime on threads of its own.
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 # The host's configuration in, capture records out.
 serde_json = "1"
+# HTTP/2: hyper serves the app and drives the upstream, one connection each.
+hyper = { version = "1", default-features = false, features = ["http2", "server", "client"] }
+http = "1"
+http-body = "1"
+bytes = "1"
 
 [profile.release]
 opt-level = 3

@@ -2,17 +2,21 @@
 //! behalf, and their completions.
 
 use std::ffi::c_void;
-use std::io;
+use std::future::Future;
+use std::io::{self, IoSlice};
 use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::task::{ready, Context, Poll};
+use std::time::{Duration, Instant};
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
 use crate::proxy::budget::{Held, ReadPacer};
 use crate::proxy::host::{Close, WriteBuffer};
-use crate::proxy::Shared;
+use crate::proxy::{Ctx, Shared};
 
 /// How a host read ended.
 pub enum ReadResult {
@@ -192,47 +196,12 @@ impl Flow {
     /// what counts it, charged when it arrived. With a hold time the reservation is given
     /// back if the read has not returned by then.
     pub async fn read(&self, pacer: &ReadPacer) -> io::Result<Option<(Chunk, Held)>> {
-        let reservation = self.shared.budget.acquire(pacer.reservation()).await;
-        let (sender, mut receiver) = oneshot::channel();
-        self.register(|slot| slot.read = Some(PendingRead { sender, reservation: Some(reservation) }))?;
-        self.shared.call_read(self.id);
-        let result = match pacer.hold_time() {
-            Some(grace) => {
-                tokio::select! {
-                    result = &mut receiver => result,
-                    _ = tokio::time::sleep(grace) => {
-                        let reservation = self.shared.flows().get_mut(&self.id)
-                            .and_then(|slot| slot.read.as_mut())
-                            .and_then(|pending| pending.reservation.take());
-                        drop(reservation);
-                        receiver.await
-                    }
-                }
-            }
-            None => receiver.await,
-        };
-        match result {
-            Ok((ReadResult::Data(data), Some(charged))) => Ok(Some((data, charged))),
-            Ok((ReadResult::Data(data), None)) => {
-                let charged = self.shared.budget.charge(data.footprint());
-                Ok(Some((data, charged)))
-            }
-            Ok((ReadResult::End, _)) => Ok(None),
-            Ok((ReadResult::Error(code), _)) => Err(io::Error::other(format!("flow read failed ({code})"))),
-            Err(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
-        }
+        read_flow(self.shared.clone(), self.id, pacer.reservation(), pacer.hold_time()).await
     }
 
     /// Returns once the host has taken the data.
     pub async fn write(&self, data: Vec<u8>, held: Held) -> io::Result<()> {
-        let (sender, receiver) = oneshot::channel();
-        self.register(|slot| slot.write = Some(sender))?;
-        self.shared.call_write(self.id, WriteBuffer::new(data, held));
-        match receiver.await {
-            Ok(0) => Ok(()),
-            Ok(code) => Err(io::Error::other(format!("flow write failed ({code})"))),
-            Err(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
-        }
+        write_flow(self.shared.clone(), self.id, data, held).await
     }
 
     pub fn close_write(&self) {
@@ -246,15 +215,208 @@ impl Flow {
     pub fn set_kind(&self, kind: Kind) {
         self.shared.set_kind(self.id, kind);
     }
+}
 
-    fn register(&self, store: impl FnOnce(&mut Slot)) -> io::Result<()> {
-        match self.shared.flows().get_mut(&self.id) {
-            Some(slot) => {
-                store(slot);
-                Ok(())
+/// [`Flow::read`] as a future that owns what it uses.
+async fn read_flow(
+    shared: Arc<Shared>,
+    id: u64,
+    reservation: usize,
+    hold_time: Option<Duration>,
+) -> io::Result<Option<(Chunk, Held)>> {
+    let reservation = shared.budget.acquire(reservation).await;
+    let (sender, mut receiver) = oneshot::channel();
+    register(&shared, id, |slot| slot.read = Some(PendingRead { sender, reservation: Some(reservation) }))?;
+    shared.call_read(id);
+    let result = match hold_time {
+        Some(grace) => {
+            tokio::select! {
+                result = &mut receiver => result,
+                _ = tokio::time::sleep(grace) => {
+                    let reservation = shared.flows().get_mut(&id)
+                        .and_then(|slot| slot.read.as_mut())
+                        .and_then(|pending| pending.reservation.take());
+                    drop(reservation);
+                    receiver.await
+                }
             }
-            None => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
         }
+        None => receiver.await,
+    };
+    match result {
+        Ok((ReadResult::Data(data), Some(charged))) => Ok(Some((data, charged))),
+        Ok((ReadResult::Data(data), None)) => {
+            let charged = shared.budget.charge(data.footprint());
+            Ok(Some((data, charged)))
+        }
+        Ok((ReadResult::End, _)) => Ok(None),
+        Ok((ReadResult::Error(code), _)) => Err(io::Error::other(format!("flow read failed ({code})"))),
+        Err(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
+    }
+}
+
+/// [`Flow::write`] as a future that owns what it uses.
+async fn write_flow(shared: Arc<Shared>, id: u64, data: Vec<u8>, held: Held) -> io::Result<()> {
+    let (sender, receiver) = oneshot::channel();
+    register(&shared, id, |slot| slot.write = Some(sender))?;
+    shared.call_write(id, WriteBuffer::new(data, held));
+    match receiver.await {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(io::Error::other(format!("flow write failed ({code})"))),
+        Err(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
+    }
+}
+
+fn register(shared: &Shared, id: u64, store: impl FnOnce(&mut Slot)) -> io::Result<()> {
+    match shared.flows().get_mut(&id) {
+        Some(slot) => {
+            store(slot);
+            Ok(())
+        }
+        None => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
+    }
+}
+
+// MARK: - As a byte stream
+
+type Pending<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
+
+/// A decrypting connection's flow as a byte stream, for a TLS session over it. Reads
+/// are budgeted as the relays' are and wait out the same memory gates; one write is in
+/// flight at a time, counted in the budget until the host takes it.
+pub struct FlowIo {
+    ctx: Arc<Ctx>,
+    id: u64,
+    pacer: ReadPacer,
+    reading: Option<Pending<Option<(Chunk, Held)>>>,
+    /// Read and not yet handed on, from `at`.
+    chunk: Option<(Chunk, Held)>,
+    at: usize,
+    ended: bool,
+    writing: Option<Pending<()>>,
+    shut_down: bool,
+}
+
+impl FlowIo {
+    /// Does not own the flow: whoever holds the [`Flow`] closes it.
+    pub fn new(ctx: Arc<Ctx>, flow: &Flow) -> FlowIo {
+        FlowIo {
+            ctx,
+            id: flow.id,
+            pacer: ReadPacer::new(),
+            reading: None,
+            chunk: None,
+            at: 0,
+            ended: false,
+            writing: None,
+            shut_down: false,
+        }
+    }
+
+    fn start_read(&mut self) -> Pending<Option<(Chunk, Held)>> {
+        let ctx = self.ctx.clone();
+        let (id, reservation, hold_time) = (self.id, self.pacer.reservation(), self.pacer.hold_time());
+        Box::pin(async move {
+            ctx.wait_for_headroom().await;
+            ctx.wait_for_engine_heap().await;
+            read_flow(ctx.shared.clone(), id, reservation, hold_time).await
+        })
+    }
+
+    fn poll_written(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(writing) = self.writing.as_mut() else { return Poll::Ready(Ok(())) };
+        let result = ready!(writing.as_mut().poll(cx));
+        self.writing = None;
+        Poll::Ready(result)
+    }
+
+    fn start_write(&mut self, data: Vec<u8>) {
+        let held = self.ctx.shared.budget.charge(data.capacity());
+        self.writing = Some(Box::pin(write_flow(self.ctx.shared.clone(), self.id, data, held)));
+    }
+}
+
+impl AsyncRead for FlowIo {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if let Some((chunk, _)) = this.chunk.as_ref() {
+                let n = (chunk.len() - this.at).min(buf.remaining());
+                buf.put_slice(&chunk[this.at..this.at + n]);
+                this.at += n;
+                if this.at == chunk.len() {
+                    // Hands a lent buffer back as soon as it is copied out.
+                    this.chunk = None;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.ended {
+                return Poll::Ready(Ok(()));
+            }
+            let reading = match this.reading.as_mut() {
+                Some(reading) => reading,
+                None => {
+                    let reading = this.start_read();
+                    this.reading.insert(reading)
+                }
+            };
+            let result = ready!(reading.as_mut().poll(cx));
+            this.reading = None;
+            match result {
+                Ok(Some((chunk, held))) => {
+                    this.pacer.record(chunk.len());
+                    this.ctx.record_app_read(this.id, chunk.len());
+                    if !chunk.is_empty() {
+                        this.chunk = Some((chunk, held));
+                        this.at = 0;
+                    }
+                }
+                Ok(None) => this.ended = true,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for FlowIo {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        ready!(self.poll_written(cx))?;
+        self.start_write(buf.to_vec());
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    /// One host write for everything given at once.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_written(cx))?;
+        let length = bufs.iter().map(|b| b.len()).sum();
+        let mut data = Vec::with_capacity(length);
+        for buf in bufs {
+            data.extend_from_slice(buf);
+        }
+        self.start_write(data);
+        Poll::Ready(Ok(length))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_written(cx)
+    }
+
+    /// Sends a FIN once what was written has gone.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_written(cx))?;
+        if !self.shut_down {
+            self.shut_down = true;
+            self.ctx.shared.close_flow(self.id, Close::Write);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 

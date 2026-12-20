@@ -492,6 +492,25 @@ impl Assembler {
         }
     }
 
+    /// Hands what `event` makes to the session; a part it refuses marks its record
+    /// truncated. Once the session is over, no new exchange is recorded.
+    pub fn record(&mut self, session: &CaptureSession, event: Event, now: SystemTime) {
+        if self.accepts_new_exchanges && !session.is_active() {
+            self.accepts_new_exchanges = false;
+        }
+        for action in self.consume(event, now) {
+            let truncated = match &action {
+                Action::Append { record_id, .. } => Some(record_id.clone()),
+                Action::Record(_) => None,
+            };
+            if !session.offer(action) {
+                if let Some(record_id) = truncated {
+                    self.mark_truncated(&record_id);
+                }
+            }
+        }
+    }
+
     pub fn consume(&mut self, event: Event, now: SystemTime) -> Vec<Action> {
         let sequence = event.sequence;
         match event.kind {

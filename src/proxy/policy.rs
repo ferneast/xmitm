@@ -115,7 +115,7 @@ impl PinningTracker {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Decision {
     Intercept,
-    /// No server name, or an ALPN list without http/1.1.
+    /// No server name, or an ALPN list without a protocol the proxy relays.
     NotInterceptable,
     NotListed,
     /// The app refused the proxy's certificate earlier in this session.

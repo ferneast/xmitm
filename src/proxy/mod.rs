@@ -10,10 +10,12 @@ pub mod budget;
 pub mod capture;
 pub mod config;
 pub mod flow;
+mod h2;
 pub mod host;
 pub mod memory;
 pub mod policy;
 mod relay;
+mod tls;
 pub mod upstream;
 
 #[cfg(test)]
@@ -546,7 +548,7 @@ impl Ctx {
 
     /// `Intercept` takes a decrypt slot, which the caller gives back with `release_slot`.
     pub fn admit(&self, hello: &Hello) -> Decision {
-        let Some(name) = hello.server_name.as_deref().filter(|_| hello.interceptable()) else {
+        let Some(name) = hello.server_name.as_deref().filter(|_| hello.interceptable_with(self.settings.http2)) else {
             return Decision::NotInterceptable;
         };
         if !locked(&self.hosts).contains(name) {
@@ -605,6 +607,14 @@ impl Ctx {
         if paused {
             self.shared.stats().engine_pauses += 1;
         }
+    }
+
+    /// What the two waits above check, without waiting: true while either would hold a
+    /// read.
+    pub fn reads_held(&self) -> bool {
+        let thresholds = self.thresholds();
+        (self.available)().is_some_and(|a| a < thresholds.read_floor)
+            || (self.heap)() + self.shared.lent.load(Ordering::Acquire) > thresholds.engine_heap
     }
 
     pub fn record_app_read(&self, flow: u64, bytes: usize) {

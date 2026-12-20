@@ -9,6 +9,10 @@
 //! offered it, and only then answers the app, with the protocol the upstream chose.
 //! An upstream that fails verification therefore never sees the app get a forged
 //! certificate: the app's handshake fails instead.
+//!
+//! HTTP/1.1 is relayed here, byte for byte. When the caller relays HTTP/2 itself and the
+//! upstream chooses h2, the connection stops at the end of the handshakes and hands its
+//! two TLS sessions over ([`Conn::into_h2`]).
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -17,7 +21,7 @@ use rustls::server::{Accepted, Acceptor};
 use rustls::{AlertDescription, ClientConnection, NamedGroup, ServerConnection};
 use rustls::pki_types::ServerName;
 
-use crate::engine::{Engine, Shared, ALPN_H2, ALPN_HTTP11, SUPPORTED_ALPN};
+use crate::engine::{Engine, Shared, ALPN_H2, ALPN_HTTP11, RELAYED_HTTP11, RELAYED_WITH_H2};
 use crate::http1::{Capture, Event, Http1};
 
 /// Each side's TLS buffer for outgoing data.
@@ -116,13 +120,41 @@ impl Hello {
 
     /// A server name to sign for and an application protocol the engine relays.
     pub fn interceptable(&self) -> bool {
-        self.server_name.is_some() && (!self.offers_alpn() || SUPPORTED_ALPN.iter().any(|p| self.offers(p)))
+        self.interceptable_with(false)
     }
 
-    /// The app's ALPN list cut down to what the engine relays, in the app's order.
-    fn upstream_alpn(&self) -> Vec<Vec<u8>> {
-        self.alpn.iter().filter(|p| SUPPORTED_ALPN.contains(&p.as_slice())).cloned().collect()
+    /// The same when the caller relays HTTP/2 too.
+    pub fn interceptable_with(&self, h2: bool) -> bool {
+        self.server_name.is_some() && (!self.offers_alpn() || relayed(h2).iter().any(|p| self.offers(p)))
     }
+
+    /// The app's ALPN list cut down to what is relayed, in the app's order.
+    fn upstream_alpn(&self, h2: bool) -> Vec<Vec<u8>> {
+        self.alpn.iter().filter(|p| relayed(h2).contains(&p.as_slice())).cloned().collect()
+    }
+}
+
+fn relayed(h2: bool) -> &'static [&'static [u8]] {
+    if h2 {
+        RELAYED_WITH_H2
+    } else {
+        RELAYED_HTTP11
+    }
+}
+
+/// An HTTP/2 connection whose handshakes are done, for the caller to relay.
+pub struct H2Sessions {
+    pub app: ServerConnection,
+    pub upstream: ClientConnection,
+    /// Bytes each side sent after its handshake, not yet given to its session: feed them
+    /// to it before anything read later.
+    pub app_received: Vec<u8>,
+    pub upstream_received: Vec<u8>,
+    /// Bytes for each side the caller has not taken yet: write them first.
+    pub to_app: Vec<u8>,
+    pub to_upstream: Vec<u8>,
+    pub app_negotiated: Negotiated,
+    pub upstream_negotiated: Negotiated,
 }
 
 #[derive(Debug)]
@@ -166,6 +198,13 @@ pub struct Conn {
     raw_hello: Vec<u8>,
     /// App bytes that arrived while the upstream handshake ran.
     app_backlog: Vec<u8>,
+    /// Offer h2 upstream; when the upstream takes it, hand the sessions over.
+    relay_h2: bool,
+    /// The upstream chose h2: plaintext stays in the sessions for the caller.
+    h2: bool,
+    /// h2 only: bytes a side sent after its handshake, kept for the caller.
+    app_received: Vec<u8>,
+    upstream_received: Vec<u8>,
     app: Option<ServerConnection>,
     upstream: Option<ClientConnection>,
     to_app: Vec<u8>,
@@ -202,6 +241,10 @@ impl Conn {
             hello: None,
             raw_hello: Vec::new(),
             app_backlog: Vec::new(),
+            relay_h2: false,
+            h2: false,
+            app_received: Vec::new(),
+            upstream_received: Vec::new(),
             app: None,
             upstream: None,
             to_app: Vec::new(),
@@ -263,6 +306,10 @@ impl Conn {
             (State::Hello, Side::App) => self.feed_hello(data),
             (State::Decide, Side::App) => self.hold_raw(data),
             (State::Handshake, Side::App) if self.app.is_none() => self.hold_backlog(data),
+            (State::Handshake | State::Established, _) if self.h2 && self.handshake_done(from) => {
+                self.keep_received(from, data);
+                Ok(())
+            }
             (State::Handshake | State::Established, _) => self.feed_tls(from, data),
             (State::Hello | State::Decide | State::Passthrough, _) => {
                 Err(Failure::new(ErrorKind::Usage, format!("{from:?} bytes in state {:?}", self.state)))
@@ -343,12 +390,68 @@ impl Conn {
     /// Refused, with the connection left as it was, outside the decision state or when
     /// the ClientHello is not interceptable; pass it through then.
     pub fn intercept(&mut self, capture: Capture) -> Result<(), ErrorKind> {
-        let interceptable = self.hello.as_ref().is_some_and(|h| h.interceptable());
+        self.intercept_with(capture, false)
+    }
+
+    /// The same, offering h2 upstream too when `h2` is set. If the upstream takes it,
+    /// the caller relays the connection after the handshakes: see [`Conn::into_h2`].
+    pub fn intercept_with(&mut self, capture: Capture, h2: bool) -> Result<(), ErrorKind> {
+        let interceptable = self.hello.as_ref().is_some_and(|h| h.interceptable_with(h2));
         if self.state != State::Decide || !interceptable {
             return Err(ErrorKind::Usage);
         }
+        self.relay_h2 = h2;
         let result = self.start_upstream(capture);
         result.map_err(|f| self.fail(f))
+    }
+
+    /// The side the handshakes wait for, until they are done.
+    pub fn awaiting(&self) -> Option<Side> {
+        match self.state {
+            State::Hello | State::Decide => Some(Side::App),
+            State::Handshake if self.accepted.is_some() => Some(Side::Upstream),
+            State::Handshake => Some(Side::App),
+            State::Established | State::Passthrough | State::Failed => None,
+        }
+    }
+
+    /// The upstream chose h2. Once the connection is established, take the sessions with
+    /// [`Conn::into_h2`]; no plaintext is relayed here.
+    pub fn is_h2(&self) -> bool {
+        self.h2
+    }
+
+    /// Hands an established h2 connection over; gives the connection back otherwise.
+    #[allow(clippy::result_large_err)]
+    pub fn into_h2(mut self) -> Result<H2Sessions, Conn> {
+        if !self.h2 || self.state != State::Established || self.app.is_none() || self.upstream.is_none() {
+            return Err(self);
+        }
+        let (Some(app), Some(upstream)) = (self.app.take(), self.upstream.take()) else { unreachable!() };
+        Ok(H2Sessions {
+            app,
+            upstream,
+            app_received: std::mem::take(&mut self.app_received),
+            upstream_received: std::mem::take(&mut self.upstream_received),
+            to_app: std::mem::take(&mut self.to_app),
+            to_upstream: std::mem::take(&mut self.to_upstream),
+            app_negotiated: self.app_negotiated,
+            upstream_negotiated: self.upstream_negotiated,
+        })
+    }
+
+    fn handshake_done(&self, side: Side) -> bool {
+        match side {
+            Side::App => self.app_handshake_done,
+            Side::Upstream => self.accepted.is_none() && self.app.is_some(),
+        }
+    }
+
+    fn keep_received(&mut self, from: Side, data: &[u8]) {
+        match from {
+            Side::App => self.app_received.extend_from_slice(data),
+            Side::Upstream => self.upstream_received.extend_from_slice(data),
+        }
     }
 
     fn start_upstream(&mut self, capture: Capture) -> Result<(), Failure> {
@@ -360,7 +463,7 @@ impl Conn {
         } else {
             self.shared.client_classical.clone()
         };
-        let mut upstream = ClientConnection::new_with_alpn(config, name, hello.upstream_alpn())
+        let mut upstream = ClientConnection::new_with_alpn(config, name, hello.upstream_alpn(self.relay_h2))
             .map_err(|e| Failure::new(ErrorKind::UpstreamTls, format!("upstream: {e}")))?;
         upstream.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
         self.upstream = Some(upstream);
@@ -400,6 +503,12 @@ impl Conn {
             .ok_or_else(|| Failure::new(ErrorKind::Internal, "no connection"))?
             .map_err(|e| Failure::new(side_error(from), format!("read_tls: {e}")))?;
             self.process(from)?;
+            // What follows the handshake belongs to the caller's HTTP/2 relay, and a
+            // session holds only so much plaintext unread.
+            if self.h2 && self.handshake_done(from) {
+                self.keep_received(from, data);
+                break;
+            }
             if n == 0 {
                 break;
             }
@@ -452,6 +561,7 @@ impl Conn {
                         version: upstream.protocol_version().map_or(0, u16::from),
                         alpn: alpn_code(upstream.alpn_protocol()),
                     };
+                    self.h2 = self.relay_h2 && upstream.alpn_protocol() == Some(ALPN_H2);
                     self.answer_app()?;
                 }
             }
@@ -464,11 +574,12 @@ impl Conn {
     /// The upstream handshake is done: finish the app's, with the same protocol.
     fn answer_app(&mut self) -> Result<(), Failure> {
         let Some(accepted) = self.accepted.take() else { return Ok(()) };
-        // h2 arrives with the HTTP/2 relay; until then the upstream is never offered it.
-        let config = if self.hello.as_ref().is_some_and(|h| h.needs_secp384r1) {
-            self.shared.server_http11_secp384r1.clone()
-        } else {
-            self.shared.server_http11.clone()
+        let secp384r1 = self.hello.as_ref().is_some_and(|h| h.needs_secp384r1);
+        let config = match (self.h2, secp384r1) {
+            (true, true) => self.shared.server_h2_secp384r1.clone(),
+            (true, false) => self.shared.server_h2.clone(),
+            (false, true) => self.shared.server_http11_secp384r1.clone(),
+            (false, false) => self.shared.server_http11.clone(),
         };
         match accepted.into_connection(config) {
             Ok(mut app) => {
@@ -490,6 +601,9 @@ impl Conn {
     }
 
     fn drain_plaintext(&mut self, from: Side) -> Result<(), Failure> {
+        if self.h2 {
+            return Ok(());
+        }
         let mut buf = [0u8; READ_CHUNK];
         loop {
             let read = match from {

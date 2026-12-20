@@ -6,16 +6,24 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, Request, Response};
+use http_body::{Body, Frame};
+use hyper::body::Incoming;
 use rustls::client::WebPkiServerVerifier;
 use rustls::{NamedGroup, ServerConfig, ServerConnection, StreamOwned};
 use serde_json::Value;
 
 use super::flow::{Chunk, HostBuffer, ReadResult};
+use super::h2::Spawn;
+use super::tls::TlsStream;
 use super::host::{Close, Host, Level, WriteBuffer};
 use super::{Authority, Destination, Options, Proxy, Shared};
 use crate::ca::LeafMinter;
@@ -680,4 +688,328 @@ fn an_app_end_of_stream_leaves_the_download_open() {
     assert_eq!(harness.stats().active_flows, 1);
     harness.proxy.stop();
     assert_eq!(harness.closes(), vec![(1, Close::Error)]);
+}
+
+// MARK: - HTTP/2
+
+/// A body of one chunk, then trailers if any.
+struct Fixed {
+    data: Option<Bytes>,
+    trailers: Option<HeaderMap>,
+}
+
+impl Fixed {
+    fn new(data: Vec<u8>, trailers: Option<HeaderMap>) -> Fixed {
+        Fixed { data: Some(Bytes::from(data)).filter(|d| !d.is_empty()), trailers }
+    }
+}
+
+impl Body for Fixed {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        if let Some(data) = self.data.take() {
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+        Poll::Ready(self.trailers.take().map(|t| Ok(Frame::trailers(t))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none() && self.trailers.is_none()
+    }
+}
+
+/// The whole body, and its trailers.
+async fn collect(mut body: Incoming) -> hyper::Result<(Vec<u8>, Option<HeaderMap>)> {
+    let mut data = Vec::new();
+    let mut trailers = None;
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame?;
+        if let Some(chunk) = frame.data_ref() {
+            data.extend_from_slice(chunk);
+        }
+        if let Ok(t) = frame.into_trailers() {
+            trailers = Some(t);
+        }
+    }
+    Ok((data, trailers))
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// An HTTP/2 origin for any server name: answers each request with the length and
+/// checksum of its body, or with `<size>` bytes for `/download/<size>`, then a
+/// `grpc-status` trailer.
+fn h2_origin(runtime: &tokio::runtime::Runtime, ca: &Ca, cn: &str) -> u16 {
+    let p = Arc::new(provider());
+    let minter = Arc::new(LeafMinter::new(&ca.key, cn, 4, &p).unwrap());
+    let mut config = ServerConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(minter);
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let session = ServerConnection::new(config.clone()).unwrap();
+            let io = TlsStream::new(stream, session, Vec::new(), Vec::new());
+            let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                let path = request.uri().path().to_string();
+                let (body, _) = collect(request.into_body()).await?;
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                let data = match path.strip_prefix("/download/").and_then(|size| size.parse().ok()) {
+                    Some(size) => pattern(size, 3),
+                    None => answer_for(&body).into_bytes(),
+                };
+                let answer = Fixed::new(data, Some(trailers));
+                Ok::<_, hyper::Error>(Response::builder().header("x-path", path).body(answer).unwrap())
+            });
+            tokio::spawn(hyper::server::conn::http2::Builder::new(Spawn).serve_connection(io, service));
+        }
+    });
+    port
+}
+
+/// An app on one HTTP/2 connection: POSTs each body to `/upload/<index>` at once,
+/// checks every answer and its trailer, then closes the connection.
+async fn h2_app(app: UnixStream, session: rustls::ClientConnection, bodies: Vec<Vec<u8>>) {
+    app.set_nonblocking(true).unwrap();
+    let app = tokio::net::UnixStream::from_std(app).unwrap();
+    let io = TlsStream::new(app, session, Vec::new(), Vec::new());
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let mut streams = Vec::new();
+    for (i, body) in bodies.into_iter().enumerate() {
+        let mut sender = sender.clone();
+        streams.push(tokio::spawn(async move {
+            let expected = answer_for(&body);
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("https://{HOST}/upload/{i}"))
+                .body(Fixed::new(body, None))
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.headers()["x-path"], format!("/upload/{i}").as_str());
+            let (data, trailers) = collect(response.into_body()).await.unwrap();
+            assert_eq!(String::from_utf8(data).unwrap(), expected);
+            assert_eq!(trailers.as_ref().and_then(|t| t.get("grpc-status")), Some(&HeaderValue::from_static("0")));
+        }));
+    }
+    for stream in streams {
+        stream.await.unwrap();
+    }
+    drop(sender);
+    tokio::time::timeout(Duration::from_secs(10), connection).await.unwrap().unwrap().unwrap();
+}
+
+#[test]
+fn relays_http2_streams_with_trailers_and_captures_them() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST] }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let bodies: Vec<Vec<u8>> = (0..4).map(|i| pattern(256 * 1024, 20 + i)).collect();
+    let session = app_client(&ca, &AppOptions::default());
+    runtime.block_on(h2_app(harness.open(None, port), session, bodies.clone()));
+    wait_until(|| harness.closes().iter().any(|(id, how)| *id == 1 && *how != Close::Write));
+    assert!(harness.closes().contains(&(1, Close::Normal)), "{:?}", harness.closes());
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.active_decrypts, stats.decrypt_failures), (1, 0, 0));
+
+    let directory = harness.capture_directory();
+    let mut records = records(&directory);
+    records.sort_by_key(|r| r["url"].as_str().unwrap().to_string());
+    assert_eq!(records.len(), 4, "{records:?}");
+    for (i, record) in records.iter().enumerate() {
+        assert_eq!(record["protocol"], "h2");
+        assert_eq!(record["method"], "POST");
+        assert_eq!(record["url"], format!("https://{HOST}/upload/{i}"));
+        assert_eq!(record["status"], 200);
+        assert_eq!(record["requestBodyBytes"], bodies[i].len());
+        assert_eq!(record["appKeyExchange"], "X25519MLKEM768");
+        assert_eq!(record["flags"], serde_json::json!([]));
+        let id = record["id"].as_str().unwrap();
+        let request = std::fs::read(directory.join(format!("{id}.request"))).unwrap();
+        assert!(request.starts_with(format!("POST /upload/{i} HTTP/2\r\n").as_bytes()));
+        assert!(request.ends_with(&bodies[i]));
+        let response = std::fs::read(directory.join(format!("{id}.response"))).unwrap();
+        assert!(response.starts_with(b"HTTP/2 200\r\n"));
+        assert!(response.ends_with(answer_for(&bodies[i]).as_bytes()));
+    }
+}
+
+#[test]
+fn answers_421_for_a_request_to_another_host_and_relays_the_rest() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-421",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST] }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let session = app_client(&ca, &AppOptions::default());
+    let app = harness.open(None, port);
+    runtime.block_on(async move {
+        app.set_nonblocking(true).unwrap();
+        let app = tokio::net::UnixStream::from_std(app).unwrap();
+        let io = TlsStream::new(app, session, Vec::new(), Vec::new());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let elsewhere = Request::builder().uri("https://other.test/x").body(Fixed::new(Vec::new(), None)).unwrap();
+        let response = sender.send_request(elsewhere).await.unwrap();
+        assert_eq!(response.status().as_u16(), 421);
+        assert_eq!(collect(response.into_body()).await.unwrap().0, b"");
+        let body = pattern(4096, 7);
+        let expected = answer_for(&body);
+        let request =
+            Request::builder().method("POST").uri(format!("https://{HOST}/upload/0")).body(Fixed::new(body, None)).unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(String::from_utf8(collect(response.into_body()).await.unwrap().0).unwrap(), expected);
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(10), connection).await.unwrap().unwrap().unwrap();
+    });
+    wait_until(|| harness.closes().iter().any(|(id, how)| *id == 1 && *how != Close::Write));
+    assert!(harness.closes().contains(&(1, Close::Normal)), "{:?}", harness.closes());
+    let mut statuses: Vec<_> = records(&harness.capture_directory()).iter().map(|r| r["status"].clone()).collect();
+    statuses.sort_by_key(|s| s.as_i64());
+    assert_eq!(statuses, [serde_json::json!(200), serde_json::json!(421)]);
+}
+
+#[test]
+fn with_http2_on_a_server_without_it_is_relayed_as_http11() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-fallback",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST] }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let body = pattern(32 * 1024, 9);
+    let exchange = https_request(harness.open(None, port), &ca, &body).unwrap();
+    assert!(exchange.response.starts_with("HTTP/1.1 200 OK\r\n"), "{}", exchange.response);
+    assert!(exchange.response.ends_with(&answer_for(&body)));
+    assert_eq!(harness.wait_for_closes(2).last(), Some(&(1, Close::Normal)));
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["protocol"], "http/1.1");
+}
+
+#[test]
+fn concurrent_http2_streams_arrive_whole_within_a_small_budget() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-budget",
+        Setup {
+            config: serde_json::json!({
+                "decryptHosts": [HOST], "forwardInFlightKiB": 64, "capture": "heads"
+            }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let connections: Vec<_> = (0..4u8)
+        .map(|c| {
+            let bodies: Vec<Vec<u8>> = (0..4).map(|i| pattern(256 * 1024, c * 4 + i)).collect();
+            h2_app(harness.open(None, port), app_client(&ca, &AppOptions::default()), bodies)
+        })
+        .collect();
+    runtime.block_on(async {
+        let tasks: Vec<_> = connections.into_iter().map(tokio::spawn).collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+    });
+    wait_until(|| harness.stats().active_decrypts == 0);
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.decrypt_failures), (4, 0));
+    wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 16);
+    assert!(records.iter().all(|r| r["requestBodyBytes"] == 0), "heads only records no body");
+}
+
+#[test]
+fn concurrent_http2_downloads_arrive_whole_within_a_small_budget() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-download",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "forwardInFlightKiB": 64 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    const SIZE: usize = 1024 * 1024;
+    let expected = checksum(&pattern(SIZE, 3));
+    let connections: Vec<_> = (0..2)
+        .map(|_| (harness.open(None, port), app_client(&ca, &AppOptions::default())))
+        .collect();
+    runtime.block_on(async {
+        let mut streams = Vec::new();
+        for (app, session) in connections {
+            app.set_nonblocking(true).unwrap();
+            let io = TlsStream::new(tokio::net::UnixStream::from_std(app).unwrap(), session, Vec::new(), Vec::new());
+            let (sender, connection) =
+                hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+            tokio::spawn(connection);
+            for _ in 0..4 {
+                let mut sender = sender.clone();
+                streams.push(tokio::spawn(async move {
+                    let request =
+                        Request::get(format!("https://{HOST}/download/{SIZE}")).body(Fixed::new(Vec::new(), None)).unwrap();
+                    let response = sender.send_request(request).await.unwrap();
+                    let (data, trailers) = collect(response.into_body()).await.unwrap();
+                    assert_eq!((data.len(), checksum(&data)), (SIZE, expected));
+                    assert!(trailers.is_some_and(|t| t.contains_key("grpc-status")));
+                }));
+            }
+        }
+        for stream in streams {
+            stream.await.unwrap();
+        }
+    });
+    assert!(harness.stats().bytes_down > SIZE as u64 * 8, "server bytes are counted");
+    wait_until(|| harness.stats().active_decrypts == 0);
+    assert_eq!(harness.stats().decrypt_failures, 0);
+    wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
 }

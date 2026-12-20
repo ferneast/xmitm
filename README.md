@@ -35,9 +35,9 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
   user-interactive QoS, the class the system delivers flow completions at: at the
   default QoS the threads lost the CPU to the app sending data, and that data waited in
   memory.
-- **Capture files.** Decrypted HTTP/1.1 requests and responses are written to a session
-  directory: an index of JSON lines plus each message's head and body. A slow disk
-  truncates a body instead of holding a connection back.
+- **Capture files.** Decrypted requests and responses, HTTP/1.1 and HTTP/2, are written
+  to a session directory: an index of JSON lines plus each message's head and body. A
+  slow disk truncates a body instead of holding a connection back.
 
 ## TLS
 
@@ -63,11 +63,35 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
 - **Frames HTTP/1.1 for capture.** Request and response heads and bodies (transfer
   coding removed, content coding kept) are captured. The bytes relayed between client
   and server are never altered. Framing stops after a protocol switch.
+- **Relays HTTP/2 through [hyper](https://github.com/hyperium/hyper).**
+  Once both handshakes are done, an h2 connection leaves the TLS engine: hyper serves
+  the client on one session and drives the server on the other, stream by stream, with
+  bodies and trailers streamed through. Small flow-control windows and send buffers keep
+  what one connection holds under a megabyte. Headers are re-encoded and frames
+  re-split on the way, so an h2 capture shows the messages as hyper parsed them. A
+  request for another host than the one the client's certificate was minted for is
+  answered 421 Misdirected Request instead of being sent to the wrong server.
 - **Contains panics.** Every exported function catches unwinding, and a panic in one
   connection closes that flow only.
 
-HTTP/2 is not relayed yet: an h2-capable client is offered HTTP/1.1, and a client that
+With HTTP/2 turned off, an h2-capable client is offered HTTP/1.1, and a client that
 offers only h2 is passed through.
+
+## Configuration
+
+The host passes a JSON object when it starts the proxy. Every key is optional; unknown
+keys and values of the wrong type are ignored.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `decryptHosts` | Host names whose port 443 connections are decrypted; `*.example.com` matches subdomains. `rules.json` in the data directory replaces the list on reload. | none: decryption is off |
+| `http2` | Relay HTTP/2 when the server chooses it. | `true` |
+| `capture` | `none`, `heads` or `bodies`. | `bodies` |
+| `captureSeconds`, `captureRequests`, `captureMiB` | When a capture session ends. | 180, 100, 50 |
+| `captureNotification` | A Darwin notification posted when a session's index grows. | none |
+| `forwardInFlightKiB` | The byte budget. | derived from the memory limit |
+| `sendBufferKiB` | `SO_SNDBUF` of upstream sockets. | 1024 |
+| `workerThreads` | Runtime threads, 1 to 8. | 2 |
 
 ## Building
 
@@ -87,7 +111,7 @@ cargo test
 
 The TLS tests run both handshakes in memory, with rustls playing the client and the
 server. The proxy tests drive whole connections through a test host: the app's side is
-a client in the test, the upstream a local plain or TLS server.
+a client in the test, the upstream a local plain, HTTPS or HTTP/2 server.
 
 ## C interface
 

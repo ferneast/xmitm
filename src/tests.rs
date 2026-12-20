@@ -416,6 +416,134 @@ fn no_alpn_from_the_app_means_none_upstream() {
     assert_eq!(run.app.alpn_protocol(), None);
 }
 
+fn read_plaintext(reader: &mut dyn Read) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16384];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    out
+}
+
+fn tls_out(conn: &mut rustls::Connection) -> Vec<u8> {
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).unwrap();
+    }
+    out
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const H2_EMPTY_SETTINGS: &[u8] = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+
+#[test]
+fn an_h2_upstream_hands_both_sessions_over_after_the_handshakes() {
+    let ca = new_ca();
+    let engine = engine(&ca);
+    let mut app = app_client(&ca, &AppOptions::default());
+    // Written before the handshake, it leaves with the app's Finished.
+    app.writer().write_all(H2_PREFACE).unwrap();
+    let mut run = Run::new(&engine, app, Origin::new(&ca, vec![b"h2", b"http/1.1"]));
+
+    run.step();
+    assert!(run.conn.hello().unwrap().interceptable_with(true));
+    assert_eq!(run.conn.awaiting(), Some(Side::App));
+    run.conn.intercept_with(Capture::HeadsAndBodies, true).unwrap();
+    assert_eq!(run.conn.awaiting(), Some(Side::Upstream));
+    run.settle();
+
+    assert_eq!(run.origin.offered_alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()], "the app's order");
+    assert_eq!(run.app.alpn_protocol(), Some(&b"h2"[..]), "the app gets what the upstream chose");
+    assert_eq!(run.conn.state(), State::Established);
+    assert!(run.conn.is_h2());
+    assert_eq!(run.conn.awaiting(), None);
+    assert!(run.origin.received.is_empty(), "the connection relays no h2 plaintext itself");
+    let settings = run.origin.send(H2_EMPTY_SETTINGS);
+    run.conn.feed(Side::Upstream, &settings).unwrap();
+    assert_eq!(run.conn.pending(Side::App), 0);
+    assert!(run.events().is_empty());
+
+    let Run { conn, mut app, mut origin, .. } = run;
+    let Ok(sessions) = conn.into_h2() else { panic!("not handed over") };
+    let H2Sessions { app: session_app, upstream: session_upstream, app_received, upstream_received, to_app, to_upstream, app_negotiated, upstream_negotiated } = sessions;
+    assert!(to_app.is_empty() && to_upstream.is_empty(), "the caller took everything");
+    assert_eq!((app_negotiated.alpn, upstream_negotiated.alpn), (2, 2));
+    assert_eq!(app_negotiated.group, X25519MLKEM768);
+
+    // What each side sent may sit in its session already or in what was kept: read
+    // the one, then feed the other.
+    let mut session_app = rustls::Connection::Server(session_app);
+    let mut from_app = read_plaintext(&mut session_app.reader());
+    let mut rest = &app_received[..];
+    while !rest.is_empty() {
+        session_app.read_tls(&mut rest).unwrap();
+        session_app.process_new_packets().unwrap();
+    }
+    from_app.extend(read_plaintext(&mut session_app.reader()));
+    assert_eq!(from_app, H2_PREFACE);
+
+    let mut session_upstream = rustls::Connection::Client(session_upstream);
+    let mut from_origin = read_plaintext(&mut session_upstream.reader());
+    let mut rest = &upstream_received[..];
+    while !rest.is_empty() {
+        session_upstream.read_tls(&mut rest).unwrap();
+        session_upstream.process_new_packets().unwrap();
+    }
+    from_origin.extend(read_plaintext(&mut session_upstream.reader()));
+    assert_eq!(from_origin, H2_EMPTY_SETTINGS);
+
+    // Both sessions go on talking to their peers.
+    session_app.writer().write_all(b"to the app").unwrap();
+    let tls = tls_out(&mut session_app);
+    let mut rest = &tls[..];
+    while !rest.is_empty() {
+        app.read_tls(&mut rest).unwrap();
+        app.process_new_packets().unwrap();
+    }
+    assert_eq!(read_plaintext(&mut app.reader()), b"to the app");
+    session_upstream.writer().write_all(b"to the origin").unwrap();
+    let tls = tls_out(&mut session_upstream);
+    origin.exchange(&tls);
+    assert_eq!(origin.received, b"to the origin");
+}
+
+#[test]
+fn an_upstream_without_h2_is_relayed_here_as_http11() {
+    let ca = new_ca();
+    let engine = engine(&ca);
+    let mut app = app_client(&ca, &AppOptions::default());
+    app.writer().write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\n\r\n").unwrap();
+    let mut run = Run::new(&engine, app, Origin::new(&ca, vec![b"http/1.1"]));
+    run.step();
+    run.conn.intercept_with(Capture::None, true).unwrap();
+    run.settle();
+    assert_eq!(run.origin.offered_alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    assert_eq!(run.app.alpn_protocol(), Some(&b"http/1.1"[..]));
+    assert!(!run.conn.is_h2());
+    assert!(run.origin.received.starts_with(b"GET / HTTP/1.1\r\n"), "relayed by the connection");
+    assert!(run.conn.into_h2().is_err());
+}
+
+#[test]
+fn an_h2_only_hello_is_interceptable_when_h2_is_relayed() {
+    let ca = new_ca();
+    let engine = engine(&ca);
+    let mut app = app_client(&ca, &AppOptions { alpn: vec![b"h2"], ..Default::default() });
+    app.writer().write_all(H2_PREFACE).unwrap();
+    let mut run = Run::new(&engine, app, Origin::new(&ca, vec![b"h2"]));
+    run.step();
+    assert!(!run.conn.hello().unwrap().interceptable());
+    assert!(run.conn.hello().unwrap().interceptable_with(true));
+    run.conn.intercept_with(Capture::None, true).unwrap();
+    run.settle();
+    assert_eq!(run.origin.offered_alpn, vec![b"h2".to_vec()]);
+    assert_eq!(run.app.alpn_protocol(), Some(&b"h2"[..]));
+    assert!(run.conn.into_h2().is_ok());
+}
+
 #[test]
 fn an_h2_only_hello_is_passed_through_unchanged() {
     let ca = new_ca();

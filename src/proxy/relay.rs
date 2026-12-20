@@ -14,6 +14,7 @@ use crate::conn::{Conn, ErrorKind, Negotiated, Pinning, Side, State};
 use crate::engine::Engine;
 use crate::proxy::budget::{Held, ReadPacer};
 use crate::proxy::capture::{key_exchange_name, Action, Assembler, CaptureSession, Flag};
+use crate::proxy::h2;
 use crate::proxy::flow::{Chunk, Flow, Kind};
 use crate::proxy::host::{Close, Level};
 use crate::proxy::policy::Decision;
@@ -141,7 +142,7 @@ async fn inspect(ctx: &Arc<Ctx>, flow: &Flow, target: &str, port: u16, engine: A
         if let Some(hello) = conn.hello().cloned() {
             let decision = ctx.admit(&hello);
             if decision == Decision::Intercept {
-                if conn.intercept(ctx.capture_mode()).is_ok() {
+                if conn.intercept_with(ctx.capture_mode(), ctx.settings.http2).is_ok() {
                     decrypt(ctx, flow, conn, stream, hello.server_name.unwrap_or_default()).await;
                     return;
                 }
@@ -224,6 +225,30 @@ struct Outcome {
     upstream: Negotiated,
     unparsed: bool,
     upgraded: bool,
+    h2: bool,
+}
+
+impl Outcome {
+    fn of(conn: &Conn, graceful: bool) -> Outcome {
+        let (error, message) = conn.error();
+        let http = conn.http();
+        Outcome {
+            error,
+            message: message.unwrap_or("").to_string(),
+            graceful,
+            requests: http.requests,
+            responses: http.responses,
+            last_status: http.last_status,
+            plaintext_up: conn.plaintext_up,
+            plaintext_down: conn.plaintext_down,
+            pinning: conn.pinning,
+            app: conn.app_negotiated,
+            upstream: conn.upstream_negotiated,
+            unparsed: http.is_unparsed(),
+            upgraded: http.upgraded,
+            h2: false,
+        }
+    }
 }
 
 /// Gives a decrypt slot back however the connection ends.
@@ -236,7 +261,7 @@ impl Drop for DecryptSlot<'_> {
     }
 }
 
-async fn decrypt(ctx: &Ctx, flow: &Flow, conn: Conn, stream: TcpStream, server_name: String) {
+async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream, server_name: String) {
     let id = flow.id;
     flow.set_kind(Kind::Decrypt);
     {
@@ -247,8 +272,18 @@ async fn decrypt(ctx: &Ctx, flow: &Flow, conn: Conn, stream: TcpStream, server_n
     let slot = DecryptSlot(ctx);
     let started_at = SystemTime::now();
     let capture = ctx.shared.capture();
-    let assembler = capture.as_ref().map(|_| Assembler::new(id, server_name.clone()));
-    let outcome = relay_decrypted(ctx, flow, conn, stream, capture.clone(), assembler).await;
+    let mut assembler = capture.as_ref().map(|_| Assembler::new(id, server_name.clone()));
+    let (reader, mut writer) = stream.into_split();
+    let outcome = if !handshake(ctx, flow, &mut conn, &reader, &mut writer).await {
+        Outcome::of(&conn, false)
+    } else {
+        note_established(ctx, id, &conn, assembler.as_mut());
+        if conn.is_h2() {
+            relay_h2(ctx, flow, conn, reader, writer, capture.clone(), assembler).await
+        } else {
+            relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler).await
+        }
+    };
 
     let pinned = ctx.record_pinning(&server_name, outcome.pinning);
     let flag = if pinned {
@@ -276,7 +311,8 @@ async fn decrypt(ctx: &Ctx, flow: &Flow, conn: Conn, stream: TcpStream, server_n
     ctx.log(
         Level::Info,
         &format!(
-            "decrypt #{id} done requests={} responses={} status={} up={} down={} graceful={} error={:?} pinning={:?} unparsed={} upgraded={}{}",
+            "decrypt #{id} done {} requests={} responses={} status={} up={} down={} graceful={} error={:?} pinning={:?} unparsed={} upgraded={}{}",
+            if o.h2 { "h2" } else { "http/1.1" },
             o.requests,
             o.responses,
             o.last_status,
@@ -294,10 +330,145 @@ async fn decrypt(ctx: &Ctx, flow: &Flow, conn: Conn, stream: TcpStream, server_n
             }
         ),
     );
-    if o.error != ErrorKind::None {
+    if o.error != ErrorKind::None || !o.message.is_empty() {
         ctx.log(Level::Debug, &format!("decrypt #{id} {server_name}: {}", o.message));
     }
     flow.close(if o.graceful { Close::Normal } else { Close::Error });
+}
+
+/// Both handshakes, in turn: until the connection is established one side waits for
+/// the other, so one loop writes what the engine produced and reads the side it waits
+/// for. False when the connection failed; what the engine had for either side, an alert
+/// above all, is written by then.
+async fn handshake(
+    ctx: &Ctx,
+    flow: &Flow,
+    conn: &mut Conn,
+    reader: &OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+) -> bool {
+    let id = flow.id;
+    let mut pacer = ReadPacer::new();
+    loop {
+        let upstream_bound = take_all(conn, Side::Upstream);
+        if !upstream_bound.is_empty() {
+            if let Err(e) = writer.write_all(&upstream_bound).await {
+                ctx.log(Level::Debug, &format!("decrypt #{id} upstream write failed in the handshake: {e}"));
+                return false;
+            }
+        }
+        let app_bound = take_all(conn, Side::App);
+        if !app_bound.is_empty() {
+            let held = ctx.shared.budget.charge(app_bound.capacity());
+            if let Err(e) = flow.write(app_bound, held).await {
+                ctx.log(Level::Debug, &format!("decrypt #{id} app write failed in the handshake: {e}"));
+                return false;
+            }
+        }
+        if conn.state() == State::Failed {
+            return false;
+        }
+        let Some(side) = conn.awaiting() else { return conn.state() == State::Established };
+        ctx.wait_for_headroom().await;
+        ctx.wait_for_engine_heap().await;
+        let read = match side {
+            Side::App => flow.read(&pacer).await.map(|read| {
+                read.map(|(data, held)| {
+                    pacer.record(data.len());
+                    ctx.record_app_read(id, data.len());
+                    (data, held)
+                })
+            }),
+            Side::Upstream => read_chunk(reader).await.map(|read| {
+                read.map(|data| {
+                    let held = ctx.shared.budget.charge(data.capacity());
+                    ctx.record_server_read(id, data.len());
+                    (Chunk::Owned(data), held)
+                })
+            }),
+        };
+        match read {
+            Ok(Some((data, held))) => {
+                let _ = conn.feed(side, &data);
+                drop((data, held));
+            }
+            Ok(None) => {
+                conn.eof(side);
+                // The engine fails on an end mid-handshake; this only stops the loop from
+                // reading an ended side again should it not.
+                if conn.state() != State::Failed {
+                    return false;
+                }
+            }
+            Err(e) => {
+                ctx.log(Level::Debug, &format!("decrypt #{id} {side:?} read ended in the handshake: {e}"));
+                conn.eof(side);
+                if conn.state() != State::Failed {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn note_established(ctx: &Ctx, id: u64, conn: &Conn, assembler: Option<&mut Assembler>) {
+    let app = key_exchange_name(conn.app_negotiated.group);
+    let upstream = key_exchange_name(conn.upstream_negotiated.group);
+    ctx.log(
+        Level::Info,
+        &format!(
+            "decrypt #{id} established app={}/{} upstream={}/{}{}",
+            app.as_deref().unwrap_or("-"),
+            version_name(conn.app_negotiated.version),
+            upstream.as_deref().unwrap_or("-"),
+            version_name(conn.upstream_negotiated.version),
+            if conn.is_h2() { " h2" } else { "" },
+        ),
+    );
+    if let Some(assembler) = assembler {
+        assembler.app_key_exchange = app;
+        assembler.upstream_key_exchange = upstream;
+    }
+}
+
+async fn relay_h2(
+    ctx: &Arc<Ctx>,
+    flow: &Flow,
+    conn: Conn,
+    reader: OwnedReadHalf,
+    writer: OwnedWriteHalf,
+    capture: Option<Arc<CaptureSession>>,
+    assembler: Option<Assembler>,
+) -> Outcome {
+    let pinning = conn.pinning;
+    let host = conn.hello().and_then(|hello| hello.server_name.clone()).unwrap_or_default();
+    let sessions = match conn.into_h2() {
+        Ok(sessions) => sessions,
+        Err(conn) => return Outcome::of(&conn, false),
+    };
+    let (app, upstream) = (sessions.app_negotiated, sessions.upstream_negotiated);
+    let stream = match reader.reunite(writer) {
+        Ok(stream) => stream,
+        Err(_) => unreachable!("the halves of one stream"),
+    };
+    let capture = capture.zip(assembler);
+    let totals = h2::relay(ctx.clone(), flow, sessions, stream, &host, ctx.capture_mode(), capture).await;
+    Outcome {
+        error: ErrorKind::None,
+        message: totals.message,
+        graceful: totals.graceful,
+        requests: totals.requests,
+        responses: totals.responses,
+        last_status: totals.last_status,
+        plaintext_up: totals.plaintext_up,
+        plaintext_down: totals.plaintext_down,
+        pinning,
+        app,
+        upstream,
+        unparsed: false,
+        upgraded: false,
+        h2: true,
+    }
 }
 
 enum Event {
@@ -327,11 +498,11 @@ async fn relay_decrypted(
     ctx: &Ctx,
     flow: &Flow,
     conn: Conn,
-    stream: TcpStream,
+    reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
     capture: Option<Arc<CaptureSession>>,
     assembler: Option<Assembler>,
 ) -> Outcome {
-    let (reader, mut writer) = stream.into_split();
     let (events, event_receiver) = mpsc::unbounded_channel();
     let (failures, failure_receiver) = mpsc::unbounded_channel();
     let (to_app, app_queue) = mpsc::unbounded_channel();
@@ -346,9 +517,7 @@ async fn relay_decrypted(
         to_upstream,
         capture,
         assembler,
-        established: false,
     };
-    // Whatever the engine produced while the hello was read: its ClientHello to the server.
     consumer.flush();
 
     let readers = async {
@@ -392,7 +561,6 @@ struct Consumer<'a> {
     to_upstream: mpsc::UnboundedSender<WriteItem>,
     capture: Option<Arc<CaptureSession>>,
     assembler: Option<Assembler>,
-    established: bool,
 }
 
 impl Consumer<'_> {
@@ -436,7 +604,6 @@ impl Consumer<'_> {
                     stopped = true;
                 }
             }
-            self.note_established();
             self.drain_capture();
             if !closed_app && self.conn.should_close(Side::App) {
                 closed_app = true;
@@ -458,23 +625,7 @@ impl Consumer<'_> {
             }
         }
         self.finish_capture();
-        let (error, message) = self.conn.error();
-        let http = self.conn.http();
-        Outcome {
-            error,
-            message: message.unwrap_or("").to_string(),
-            graceful,
-            requests: http.requests,
-            responses: http.responses,
-            last_status: http.last_status,
-            plaintext_up: self.conn.plaintext_up,
-            plaintext_down: self.conn.plaintext_down,
-            pinning: self.conn.pinning,
-            app: self.conn.app_negotiated,
-            upstream: self.conn.upstream_negotiated,
-            unparsed: http.is_unparsed(),
-            upgraded: http.upgraded,
-        }
+        Outcome::of(&self.conn, graceful)
     }
 
     /// Queues everything pending for either side, counted in the byte budget until it is
@@ -500,47 +651,10 @@ impl Consumer<'_> {
         }
     }
 
-    fn note_established(&mut self) {
-        if self.established || self.conn.state() != State::Established {
-            return;
-        }
-        self.established = true;
-        let app = key_exchange_name(self.conn.app_negotiated.group);
-        let upstream = key_exchange_name(self.conn.upstream_negotiated.group);
-        self.ctx.log(
-            Level::Info,
-            &format!(
-                "decrypt #{} established app={}/{} upstream={}/{}",
-                self.id,
-                app.as_deref().unwrap_or("-"),
-                version_name(self.conn.app_negotiated.version),
-                upstream.as_deref().unwrap_or("-"),
-                version_name(self.conn.upstream_negotiated.version),
-            ),
-        );
-        if let Some(assembler) = self.assembler.as_mut() {
-            assembler.app_key_exchange = app;
-            assembler.upstream_key_exchange = upstream;
-        }
-    }
-
     fn drain_capture(&mut self) {
         while let Some(event) = self.conn.pop_event() {
             let (Some(capture), Some(assembler)) = (self.capture.as_ref(), self.assembler.as_mut()) else { continue };
-            if assembler.accepts_new_exchanges && !capture.is_active() {
-                assembler.accepts_new_exchanges = false;
-            }
-            for action in assembler.consume(event, SystemTime::now()) {
-                let truncated = match &action {
-                    Action::Append { record_id, .. } => Some(record_id.clone()),
-                    Action::Record(_) => None,
-                };
-                if !capture.offer(action) {
-                    if let Some(record_id) = truncated {
-                        assembler.mark_truncated(&record_id);
-                    }
-                }
-            }
+            assembler.record(capture, event, SystemTime::now());
         }
     }
 

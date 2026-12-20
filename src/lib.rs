@@ -9,7 +9,8 @@
 //! TLS server presenting a leaf certificate signed on demand by the host's CA; towards
 //! the server it is an ordinary TLS client that verifies the server with the operating
 //! system's trust store. HTTP/1.1 messages are framed for capture and relayed byte for
-//! byte.
+//! byte; an HTTP/2 connection is handed over once its handshakes are done, and the
+//! proxy relays it with hyper.
 //!
 //! The C interface is in `include/xmitm.h`.
 
@@ -25,7 +26,7 @@ mod proxy;
 mod tests;
 
 pub use ca::GeneratedCa;
-pub use conn::{Conn, ErrorKind, Hello, Negotiated, Pinning, Side, State};
+pub use conn::{Conn, ErrorKind, H2Sessions, Hello, Negotiated, Pinning, Side, State};
 pub use engine::{generate_ca, Engine};
 pub use http1::{Capture, Event, EventKind};
 

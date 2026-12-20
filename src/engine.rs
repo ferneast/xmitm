@@ -12,8 +12,10 @@ use crate::ca::{self, GeneratedCa, LeafMinter};
 
 pub(crate) const ALPN_HTTP11: &[u8] = b"http/1.1";
 pub(crate) const ALPN_H2: &[u8] = b"h2";
-/// The application protocols the engine can relay, as offered in ALPN.
-pub(crate) const SUPPORTED_ALPN: &[&[u8]] = &[ALPN_HTTP11];
+/// The application protocols the engine relays itself, as offered in ALPN.
+pub(crate) const RELAYED_HTTP11: &[&[u8]] = &[ALPN_HTTP11];
+/// The same when the caller relays HTTP/2 ([`crate::Conn::into_h2`]).
+pub(crate) const RELAYED_WITH_H2: &[&[u8]] = &[ALPN_H2, ALPN_HTTP11];
 
 pub(crate) struct Shared {
     pub(crate) minter: Arc<LeafMinter>,
@@ -24,6 +26,9 @@ pub(crate) struct Shared {
     pub(crate) server_http11: Arc<ServerConfig>,
     /// The same with secp384r1, for a client that offers none of the other groups.
     pub(crate) server_http11_secp384r1: Arc<ServerConfig>,
+    /// The app side once the upstream negotiated h2, without and with secp384r1.
+    pub(crate) server_h2: Arc<ServerConfig>,
+    pub(crate) server_h2_secp384r1: Arc<ServerConfig>,
     /// The upstream side when the app offered X25519MLKEM768.
     pub(crate) client_post_quantum: Arc<ClientConfig>,
     /// The upstream side when it did not: classical groups only, so the proxy's
@@ -84,8 +89,10 @@ impl Engine {
             kx_groups: provider.kx_groups.iter().copied().filter(|g| g.name() != NamedGroup::secp384r1).collect(),
             ..(*provider).clone()
         });
-        let server = server_config(without_secp384r1, minter.clone())?;
-        let server_secp384r1 = server_config(provider.clone(), minter.clone())?;
+        let server = server_config(without_secp384r1.clone(), minter.clone(), ALPN_HTTP11)?;
+        let server_secp384r1 = server_config(provider.clone(), minter.clone(), ALPN_HTTP11)?;
+        let server_h2 = server_config(without_secp384r1, minter.clone(), ALPN_H2)?;
+        let server_h2_secp384r1 = server_config(provider.clone(), minter.clone(), ALPN_H2)?;
 
         let sessions = Arc::new(ClientSessionMemoryCache::new(32));
         let post_quantum = client_config(provider.clone(), verifier.clone(), sessions.clone())?;
@@ -99,6 +106,8 @@ impl Engine {
                 minter,
                 server_http11: Arc::new(server),
                 server_http11_secp384r1: Arc::new(server_secp384r1),
+                server_h2: Arc::new(server_h2),
+                server_h2_secp384r1: Arc::new(server_h2_secp384r1),
                 client_post_quantum: Arc::new(post_quantum),
                 client_classical: Arc::new(classical),
             }),
@@ -111,13 +120,13 @@ impl Engine {
     }
 }
 
-fn server_config(provider: Arc<CryptoProvider>, minter: Arc<LeafMinter>) -> Result<ServerConfig, String> {
+fn server_config(provider: Arc<CryptoProvider>, minter: Arc<LeafMinter>, alpn: &[u8]) -> Result<ServerConfig, String> {
     let mut server = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_cert_resolver(minter);
-    server.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    server.alpn_protocols = vec![alpn.to_vec()];
     // Every app connection gets a full handshake, so each one shows up and is decided
     // on its own.
     server.session_storage = Arc::new(NoServerSessionStorage {});

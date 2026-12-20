@@ -24,6 +24,9 @@ pub struct Settings {
     /// Hosts whose port 443 connections are decrypted (`decryptHosts`). Empty: decryption
     /// is off.
     pub decrypt_hosts: Vec<String>,
+    /// Decrypted connections whose server speaks HTTP/2 are relayed as HTTP/2 (`http2`, on
+    /// by default). Off: the app is offered HTTP/1.1 only.
+    pub http2: bool,
     /// `capture`: `none`, `heads` or `bodies` (the default).
     pub capture: Capture,
     /// `captureSeconds`, `captureRequests`, `captureMiB`.
@@ -40,6 +43,7 @@ impl Default for Settings {
             send_buffer: DEFAULT_SEND_BUFFER,
             worker_threads: DEFAULT_WORKER_THREADS,
             decrypt_hosts: Vec::new(),
+            http2: true,
             capture: Capture::HeadsAndBodies,
             capture_limits: Limits::default(),
             capture_notification: None,
@@ -63,6 +67,7 @@ impl Settings {
             settings.worker_threads = (threads as usize).min(8);
         }
         settings.decrypt_hosts = strings(map.get("decryptHosts"));
+        settings.http2 = map.get("http2").and_then(Value::as_bool).unwrap_or(true);
         settings.capture = match map.get("capture").and_then(Value::as_str) {
             Some("none") => Capture::None,
             Some("heads") => Capture::Heads,
@@ -109,7 +114,7 @@ mod tests {
     fn reads_the_vendor_configuration() {
         let json = br#"{"forwardInFlightKiB": 512, "sendBufferKiB": 256.0, "decryptHosts": ["a.test", 3, "*.b.test"],
             "capture": "heads", "captureSeconds": 30, "captureRequests": 0, "captureMiB": 5,
-            "captureNotification": "x.capture", "workerThreads": 20, "unknown": true}"#;
+            "captureNotification": "x.capture", "workerThreads": 20, "http2": false, "unknown": true}"#;
         let s = Settings::parse(json);
         assert_eq!(s.in_flight, Some(512 * 1024));
         assert_eq!(s.send_buffer, 256 * 1024);
@@ -118,12 +123,14 @@ mod tests {
         assert_eq!(s.capture_limits, Limits { seconds: 30, requests: 100, bytes: 5 << 20 });
         assert_eq!(s.capture_notification.as_deref(), Some("x.capture"));
         assert_eq!(s.worker_threads, 8);
+        assert!(!s.http2);
+        assert!(Settings::default().http2);
     }
 
     #[test]
     fn anything_unreadable_gives_the_defaults() {
         assert_eq!(Settings::parse(b"not json"), Settings::default());
         assert_eq!(Settings::parse(b"[1]"), Settings::default());
-        assert_eq!(Settings::parse(br#"{"capture": "nonsense", "sendBufferKiB": -4}"#), Settings::default());
+        assert_eq!(Settings::parse(br#"{"capture": "nonsense", "sendBufferKiB": -4, "http2": 1}"#), Settings::default());
     }
 }
