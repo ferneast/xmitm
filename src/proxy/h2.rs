@@ -23,6 +23,7 @@ use crate::conn::H2Sessions;
 use crate::http1::{Capture, Event, EventKind};
 use crate::proxy::capture::{Assembler, CaptureSession};
 use crate::proxy::flow::{Flow, FlowIo};
+use crate::proxy::slots::{self, Evictable};
 use crate::proxy::tls::TlsStream;
 use crate::proxy::Ctx;
 
@@ -52,6 +53,7 @@ pub struct Totals {
 
 /// Runs until both connections have ended. The caller closes the flow. `host` is the
 /// name the app asked for in its ClientHello, the only one its certificate covers.
+#[allow(clippy::too_many_arguments)]
 pub async fn relay(
     ctx: Arc<Ctx>,
     flow: &Flow,
@@ -60,6 +62,7 @@ pub async fn relay(
     host: &str,
     mode: Capture,
     capture: Option<(Arc<CaptureSession>, Assembler)>,
+    evictable: Option<Arc<Evictable>>,
 ) -> Totals {
     let exchanges = Arc::new(Exchanges {
         next: AtomicU64::new(0),
@@ -75,6 +78,7 @@ pub async fn relay(
             assembler.protocol = "h2".into();
             Recorder { session, assembler: Mutex::new(assembler), finished: AtomicBool::new(false) }
         }),
+        evictable,
     });
     let (graceful, message) = run(ctx, flow, sessions, stream, &exchanges).await;
     if let Some(recorder) = exchanges.recorder.as_ref() {
@@ -100,7 +104,7 @@ async fn run(
     exchanges: &Arc<Exchanges>,
 ) -> (bool, String) {
     let upstream = Upstream { stream, ctx: ctx.clone(), id: flow.id, pause: None };
-    let app = TlsStream::new(FlowIo::new(ctx, flow), sessions.app, sessions.app_received, sessions.to_app);
+    let app = TlsStream::new(FlowIo::new(ctx.clone(), flow), sessions.app, sessions.app_received, sessions.to_app);
     let upstream = TlsStream::new(upstream, sessions.upstream, sessions.upstream_received, sessions.to_upstream);
     let handshake = hyper::client::conn::http2::Builder::new(Spawn)
         .initial_stream_window_size(STREAM_WINDOW)
@@ -129,20 +133,34 @@ async fn run(
             .serve_connection(app, service),
     );
     let mut client = Box::pin(client);
-    tokio::select! {
-        served = &mut server => {
-            // The service goes with the server, and with it the last handle on the
-            // upstream connection, which then ends once its streams have.
-            drop(server);
-            let served = served.or_else(|e| if exchanges.app_left(&e) { Ok(()) } else { Err(e) });
-            let driven = tokio::time::timeout(WIND_DOWN, client).await;
-            ended(("app", served), ("upstream", driven))
-        }
-        driven = &mut client => {
-            // The server is gone: tell the app, and let its streams finish.
-            server.as_mut().graceful_shutdown();
-            let served = tokio::time::timeout(WIND_DOWN, server).await;
-            ended(("upstream", driven), ("app", served))
+    loop {
+        tokio::select! {
+            served = &mut server => {
+                // The service goes with the server, and with it the last handle on the
+                // upstream connection, which then ends once its streams have.
+                drop(server);
+                let served = served.or_else(|e| if exchanges.app_left(&e) { Ok(()) } else { Err(e) });
+                let driven = tokio::time::timeout(WIND_DOWN, client).await;
+                return ended(("app", served), ("upstream", driven));
+            }
+            driven = &mut client => {
+                // The server is gone: tell the app, and let its streams finish.
+                server.as_mut().graceful_shutdown();
+                let served = tokio::time::timeout(WIND_DOWN, server).await;
+                return ended(("upstream", driven), ("app", served));
+            }
+            () = slots::asked(exchanges.evictable.as_deref()) => {
+                // GOAWAY: the app opens no new stream here, and the server ends once
+                // the streams it has are done.
+                if exchanges.is_idle() {
+                    ctx.shared.stats().evictions += 1;
+                    ctx.log(crate::proxy::host::Level::Debug, &format!("decrypt #{} closed while idle, for a new connection", flow.id));
+                    server.as_mut().graceful_shutdown();
+                } else if let Some(evictable) = exchanges.evictable.as_ref() {
+                    evictable.set_idle(false);
+                    evictable.decline();
+                }
+            }
         }
     }
 }
@@ -249,9 +267,16 @@ struct Exchanges {
     host: String,
     bodies: bool,
     recorder: Option<Recorder>,
+    evictable: Option<Arc<Evictable>>,
 }
 
 impl Exchanges {
+    /// An exchange finished, and every stream opened since has too.
+    fn is_idle(&self) -> bool {
+        let completed = self.completed.load(Ordering::Acquire);
+        completed > 0 && completed == self.requests.load(Ordering::Acquire)
+    }
+
     /// An app that is done with a connection sends GOAWAY and closes it, and the server's
     /// own last frames then fail to write. Once every response went through whole, such a
     /// write error is how the app left, not a failure.
@@ -266,7 +291,10 @@ impl Exchanges {
         request: Request<Incoming>,
     ) -> hyper::Result<Response<Relayed>> {
         let sequence = self.next.fetch_add(1, Ordering::Relaxed);
-        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.requests.fetch_add(1, Ordering::AcqRel);
+        if let Some(evictable) = self.evictable.as_ref() {
+            evictable.set_idle(false);
+        }
         let (parts, body) = request.into_parts();
         let head = request_head(&parts);
         self.up.fetch_add(head.len() as u64, Ordering::Relaxed);
@@ -398,6 +426,9 @@ impl Relayed {
         self.ended = true;
         if self.direction == Direction::Down {
             self.exchanges.completed.fetch_add(1, Ordering::AcqRel);
+            if let Some(evictable) = self.exchanges.evictable.as_ref() {
+                evictable.set_idle(self.exchanges.is_idle());
+            }
             self.exchanges.record(EventKind::ResponseEnd, self.sequence, 0, Vec::new());
         }
     }

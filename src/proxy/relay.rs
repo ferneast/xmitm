@@ -10,7 +10,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::conn::{Conn, ErrorKind, Negotiated, Pinning, Side, State};
+use crate::conn::{Conn, ErrorKind, Hello, Negotiated, Pinning, Side, State};
 use crate::engine::Engine;
 use crate::proxy::budget::{Held, ReadPacer};
 use crate::proxy::capture::{key_exchange_name, Action, Assembler, CaptureSession, Flag};
@@ -18,6 +18,7 @@ use crate::proxy::h2;
 use crate::proxy::flow::{Chunk, Flow, Kind};
 use crate::proxy::host::{Close, Level};
 use crate::proxy::policy::Decision;
+use crate::proxy::slots::{self, Acquired, Evictable, Permit};
 use crate::proxy::upstream::{self, read_chunk};
 use crate::proxy::{Ctx, Destination};
 
@@ -122,6 +123,7 @@ async fn download(ctx: &Ctx, flow: &Flow, reader: &OwnedReadHalf) -> io::Result<
 /// only once the upstream has connected.
 async fn inspect(ctx: &Arc<Ctx>, flow: &Flow, target: &str, port: u16, engine: Arc<Engine>) {
     let id = flow.id;
+    let started_at = SystemTime::now();
     let mut conn = Conn::new(&engine);
     // Whichever half fails first ends the other.
     let opened = tokio::try_join!(
@@ -140,16 +142,14 @@ async fn inspect(ctx: &Arc<Ctx>, flow: &Flow, target: &str, port: u16, engine: A
 
     if conn.state() == State::Decide {
         if let Some(hello) = conn.hello().cloned() {
-            let decision = ctx.admit(&hello);
-            if decision == Decision::Intercept {
+            let (decision, permit) = admit(ctx, &hello).await;
+            if let Some(permit) = permit {
                 if conn.intercept_with(ctx.capture_mode(), ctx.settings.http2).is_ok() {
-                    decrypt(ctx, flow, conn, stream, hello.server_name.unwrap_or_default()).await;
+                    decrypt(ctx, flow, conn, stream, hello.server_name.unwrap_or_default(), permit).await;
                     return;
                 }
-                ctx.release_slot();
             }
-            let name = hello.server_name.as_deref().unwrap_or("-");
-            ctx.log(Level::Debug, &format!("flow #{id} {name} passed through: {}", decision.name()));
+            note_passthrough(ctx, id, &hello, decision, started_at);
             let _ = conn.passthrough();
         }
     }
@@ -171,6 +171,78 @@ async fn inspect(ctx: &Arc<Ctx>, flow: &Flow, target: &str, port: u16, engine: A
     let graceful = forward(ctx, flow, stream).await;
     flow.close(if graceful { Close::Normal } else { Close::Error });
     ctx.log(Level::Debug, &format!("flow #{id} closed"));
+}
+
+/// The decision, and for an `Intercept` the decrypt slot it holds. A connection that
+/// waited for its slot is checked for memory again, as other connections may have taken
+/// it meanwhile.
+async fn admit(ctx: &Ctx, hello: &Hello) -> (Decision, Option<Permit>) {
+    let decision = ctx.admit(hello);
+    if decision != Decision::Intercept {
+        return (decision, None);
+    }
+    match ctx.decrypt_slot().await {
+        Acquired::Slot(_, Some(_)) if ctx.low_on_memory() => (Decision::LowMemory, None),
+        Acquired::Slot(permit, waited) => {
+            if let Some(waited) = waited {
+                ctx.log(Level::Debug, &format!("decrypt slot after {}ms", waited.as_millis()));
+            }
+            (Decision::Intercept, Some(permit))
+        }
+        Acquired::TimedOut(waited) => {
+            ctx.log(Level::Debug, &format!("no decrypt slot after {}ms", waited.as_millis()));
+            (Decision::Busy, None)
+        }
+    }
+}
+
+/// Counts and logs why a connection was passed through. A listed host's is logged at
+/// Info, and recorded in the capture session as a connection record; a host the app
+/// pinned only once per session, as all its connections are passed through.
+fn note_passthrough(ctx: &Ctx, id: u64, hello: &Hello, decision: Decision, started_at: SystemTime) {
+    let name = hello.server_name.as_deref().unwrap_or("-");
+    let listed = hello.server_name.as_deref().is_some_and(|n| ctx.is_listed(n));
+    let level = if listed { Level::Info } else { Level::Debug };
+    ctx.log(level, &format!("flow #{id} {name} passed through: {}", decision.name()));
+    if !listed {
+        return;
+    }
+    let flag = {
+        let mut stats = ctx.shared.stats();
+        match decision {
+            Decision::Busy => {
+                stats.passed_busy += 1;
+                Some(Flag::TooManyConnections)
+            }
+            Decision::LowMemory => {
+                stats.passed_low_memory += 1;
+                Some(Flag::LowMemory)
+            }
+            Decision::NotInterceptable => {
+                stats.passed_unsupported += 1;
+                Some(Flag::UnsupportedProtocol)
+            }
+            Decision::Pinned => {
+                stats.passed_pinned += 1;
+                Some(Flag::Pinned)
+            }
+            Decision::SessionOver => {
+                stats.passed_session_over += 1;
+                None
+            }
+            Decision::NotListed | Decision::Intercept => None,
+        }
+    };
+    let (Some(flag), Some(capture)) = (flag, ctx.shared.capture()) else { return };
+    if !capture.is_active() || (flag == Flag::Pinned && !capture.note_once(&format!("pinned {name}"))) {
+        return;
+    }
+    let mut record = Assembler::new(id, name.to_string());
+    if flag == Flag::UnsupportedProtocol {
+        let offered: Vec<String> = hello.alpn.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+        record.protocol = offered.join(",");
+    }
+    capture.offer(Action::Record(record.connection_record(flag, started_at, SystemTime::now())));
 }
 
 /// False when the app closed, or its read failed, before the hello was complete.
@@ -252,16 +324,15 @@ impl Outcome {
 }
 
 /// Gives a decrypt slot back however the connection ends.
-struct DecryptSlot<'a>(&'a Ctx);
+struct DecryptSlot<'a>(&'a Ctx, #[allow(dead_code)] Permit);
 
 impl Drop for DecryptSlot<'_> {
     fn drop(&mut self) {
-        self.0.release_slot();
         self.0.shared.stats().active_decrypts -= 1;
     }
 }
 
-async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream, server_name: String) {
+async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream, server_name: String, permit: Permit) {
     let id = flow.id;
     flow.set_kind(Kind::Decrypt);
     {
@@ -269,7 +340,7 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
         stats.decrypted += 1;
         stats.active_decrypts += 1;
     }
-    let slot = DecryptSlot(ctx);
+    let slot = DecryptSlot(ctx, permit);
     let started_at = SystemTime::now();
     let capture = ctx.shared.capture();
     let mut assembler = capture.as_ref().map(|_| Assembler::new(id, server_name.clone()));
@@ -278,10 +349,12 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
         Outcome::of(&conn, false)
     } else {
         note_established(ctx, id, &conn, assembler.as_mut());
+        let registration = ctx.slots.register(id);
+        let evictable = Some(registration.evictable.clone());
         if conn.is_h2() {
-            relay_h2(ctx, flow, conn, reader, writer, capture.clone(), assembler).await
+            relay_h2(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable).await
         } else {
-            relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler).await
+            relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable).await
         }
     };
 
@@ -302,6 +375,10 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
     }
     drop(slot);
     if let (Some(flag), Some(capture)) = (flag, capture.as_ref()) {
+        if flag == Flag::Pinned {
+            // The connections passed through from now on add nothing to this record.
+            capture.note_once(&format!("pinned {server_name}"));
+        }
         let mut record = Assembler::new(id, server_name.clone());
         record.app_key_exchange = key_exchange_name(outcome.app.group);
         record.upstream_key_exchange = key_exchange_name(outcome.upstream.group);
@@ -431,6 +508,7 @@ fn note_established(ctx: &Ctx, id: u64, conn: &Conn, assembler: Option<&mut Asse
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_h2(
     ctx: &Arc<Ctx>,
     flow: &Flow,
@@ -439,6 +517,7 @@ async fn relay_h2(
     writer: OwnedWriteHalf,
     capture: Option<Arc<CaptureSession>>,
     assembler: Option<Assembler>,
+    evictable: Option<Arc<Evictable>>,
 ) -> Outcome {
     let pinning = conn.pinning;
     let host = conn.hello().and_then(|hello| hello.server_name.clone()).unwrap_or_default();
@@ -452,7 +531,7 @@ async fn relay_h2(
         Err(_) => unreachable!("the halves of one stream"),
     };
     let capture = capture.zip(assembler);
-    let totals = h2::relay(ctx.clone(), flow, sessions, stream, &host, ctx.capture_mode(), capture).await;
+    let totals = h2::relay(ctx.clone(), flow, sessions, stream, &host, ctx.capture_mode(), capture, evictable).await;
     Outcome {
         error: ErrorKind::None,
         message: totals.message,
@@ -494,6 +573,7 @@ enum WriteItem {
 /// the two readers deliver, in order; what it produces goes to one ordered writer per
 /// side. A reader goes on only once the output of its chunk for the other side has been
 /// written: backpressure per direction, without one direction blocking the other.
+#[allow(clippy::too_many_arguments)]
 async fn relay_decrypted(
     ctx: &Ctx,
     flow: &Flow,
@@ -502,6 +582,7 @@ async fn relay_decrypted(
     mut writer: OwnedWriteHalf,
     capture: Option<Arc<CaptureSession>>,
     assembler: Option<Assembler>,
+    evictable: Option<Arc<Evictable>>,
 ) -> Outcome {
     let (events, event_receiver) = mpsc::unbounded_channel();
     let (failures, failure_receiver) = mpsc::unbounded_channel();
@@ -517,6 +598,7 @@ async fn relay_decrypted(
         to_upstream,
         capture,
         assembler,
+        evictable,
     };
     consumer.flush();
 
@@ -561,6 +643,13 @@ struct Consumer<'a> {
     to_upstream: mpsc::UnboundedSender<WriteItem>,
     capture: Option<Arc<CaptureSession>>,
     assembler: Option<Assembler>,
+    evictable: Option<Arc<Evictable>>,
+}
+
+enum Step {
+    Event(Event),
+    /// The slots asked the connection to close if idle.
+    Asked,
 }
 
 impl Consumer<'_> {
@@ -570,39 +659,26 @@ impl Consumer<'_> {
         let (mut closed_app, mut closed_upstream) = (false, false);
         let mut graceful = false;
         loop {
-            let event = tokio::select! {
-                Some(failure) = self.failures.recv() => failure,
+            // What the readers delivered goes first, so a request already read is not
+            // closed on as idle.
+            let step = tokio::select! {
+                biased;
+                Some(failure) = self.failures.recv() => Step::Event(failure),
                 event = self.events.recv() => match event {
-                    Some(event) => event,
+                    Some(event) => Step::Event(event),
                     None => break,
                 },
+                () = slots::asked(self.evictable.as_deref()) => Step::Asked,
             };
-            let mut stopped = false;
-            match event {
-                Event::Data(side, data, held, ack) => {
-                    let alive = self.conn.feed(side, &data).is_ok();
-                    // Fed to TLS: what is counted from here on is the output.
-                    drop((data, held));
-                    self.flush();
-                    let other = if side == Side::App { &self.to_upstream } else { &self.to_app };
-                    let _ = other.send(WriteItem::Resume(ack));
-                    stopped = !alive;
+            let mut stopped = match step {
+                Step::Event(event) => self.handle(event),
+                Step::Asked => {
+                    self.asked_to_close();
+                    false
                 }
-                Event::End(side) => {
-                    self.conn.eof(side);
-                    self.flush();
-                }
-                Event::ReadFailed(side, message) => {
-                    self.ctx.log(Level::Debug, &format!("decrypt #{} {side:?} read ended: {message}", self.id));
-                    // The engine tells a reset during the handshake apart from one after it.
-                    self.conn.eof(side);
-                    self.flush();
-                    stopped = true;
-                }
-                Event::WriteFailed(side, message) => {
-                    self.ctx.log(Level::Debug, &format!("decrypt #{} {side:?} write failed: {message}", self.id));
-                    stopped = true;
-                }
+            };
+            if let Some(evictable) = self.evictable.as_ref() {
+                evictable.set_idle(self.conn.is_idle());
             }
             self.drain_capture();
             if !closed_app && self.conn.should_close(Side::App) {
@@ -626,6 +702,52 @@ impl Consumer<'_> {
         }
         self.finish_capture();
         Outcome::of(&self.conn, graceful)
+    }
+
+    /// True when the relay stops.
+    fn handle(&mut self, event: Event) -> bool {
+        match event {
+            Event::Data(side, data, held, ack) => {
+                let alive = self.conn.feed(side, &data).is_ok();
+                // Fed to TLS: what is counted from here on is the output.
+                drop((data, held));
+                self.flush();
+                let other = if side == Side::App { &self.to_upstream } else { &self.to_app };
+                let _ = other.send(WriteItem::Resume(ack));
+                !alive
+            }
+            Event::End(side) => {
+                self.conn.eof(side);
+                self.flush();
+                false
+            }
+            Event::ReadFailed(side, message) => {
+                self.ctx.log(Level::Debug, &format!("decrypt #{} {side:?} read ended: {message}", self.id));
+                // The engine tells a reset during the handshake apart from one after it.
+                self.conn.eof(side);
+                self.flush();
+                true
+            }
+            Event::WriteFailed(side, message) => {
+                self.ctx.log(Level::Debug, &format!("decrypt #{} {side:?} write failed: {message}", self.id));
+                true
+            }
+        }
+    }
+
+    /// Closes both sides if no exchange is in progress; otherwise the connection stays,
+    /// and can be asked again.
+    fn asked_to_close(&mut self) {
+        let Some(evictable) = self.evictable.clone() else { return };
+        if self.conn.is_idle() {
+            self.ctx.shared.stats().evictions += 1;
+            self.ctx.log(Level::Debug, &format!("decrypt #{} closed while idle, for a new connection", self.id));
+            self.conn.shutdown();
+            self.flush();
+        } else {
+            evictable.set_idle(false);
+            evictable.decline();
+        }
     }
 
     /// Queues everything pending for either side, counted in the byte budget until it is

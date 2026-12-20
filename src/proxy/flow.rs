@@ -106,6 +106,8 @@ pub struct Slot {
     /// App to server, and server to app, before decryption.
     pub up: u64,
     pub down: u64,
+    /// When either side last carried data.
+    pub last_active: Instant,
 }
 
 /// A read the host has not completed, and the budget reserved for it, if still held.
@@ -116,7 +118,8 @@ pub(crate) struct PendingRead {
 
 impl Slot {
     pub fn new(host: String, port: u16) -> Slot {
-        Slot { read: None, write: None, kind: Kind::Opening, host, port, started: Instant::now(), up: 0, down: 0 }
+        let now = Instant::now();
+        Slot { read: None, write: None, kind: Kind::Opening, host, port, started: now, up: 0, down: 0, last_active: now }
     }
 }
 
@@ -176,6 +179,9 @@ impl Shared {
         if let Some(slot) = self.flows().get_mut(&flow) {
             slot.up += up as u64;
             slot.down += down as u64;
+            if up + down > 0 {
+                slot.last_active = Instant::now();
+            }
         }
     }
 }

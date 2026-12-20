@@ -7,8 +7,12 @@
 //! coding removed, content coding kept). Connections hand pieces over without waiting;
 //! one thread writes them in order, and what would push its queue past `QUEUE_LIMIT` is
 //! refused, so a slow disk truncates a body instead of holding a connection back.
+//!
+//! A session ends at its first limit; the proxy then starts another for the next
+//! connection it decrypts. Each new session's writer first deletes the oldest ended
+//! sessions beyond the `Retention`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -42,6 +46,23 @@ impl Default for Limits {
     }
 }
 
+/// What the capture directory keeps, the session being written included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    pub bytes: u64,
+    pub sessions: usize,
+}
+
+impl Default for Retention {
+    fn default() -> Retention {
+        Retention { bytes: 200 << 20, sessions: 100 }
+    }
+}
+
+/// A session directory nothing has written to for this long belongs to a process that
+/// is gone, even without an end in its summary.
+const ABANDONED_AFTER: Duration = Duration::from_secs(600);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndReason {
     Duration,
@@ -73,8 +94,11 @@ enum Item {
 struct State {
     queued: usize,
     bytes: u64,
+    /// Exchange records: connection records do not count toward the request limit.
     records: u64,
     ended: Option<EndReason>,
+    /// Keys `note_once` has seen.
+    noted: HashSet<String>,
 }
 
 pub struct CaptureSession {
@@ -89,7 +113,13 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     /// None when the session's directory cannot be created.
-    pub fn start(root: &Path, limits: Limits, notification: Option<String>, log: Logger) -> Option<Arc<CaptureSession>> {
+    pub fn start(
+        root: &Path,
+        limits: Limits,
+        retention: Retention,
+        notification: Option<String>,
+        log: Logger,
+    ) -> Option<Arc<CaptureSession>> {
         let now = SystemTime::now();
         // 2026-12-20T153000Z-41023: sorts by start time, and stays a valid file name.
         let id = format!("{}-{}", compact_stamp(now), random_u16());
@@ -110,9 +140,13 @@ impl CaptureSession {
         let writer = {
             let state = state.clone();
             let log = log.clone();
+            let root = root.to_path_buf();
             std::thread::Builder::new()
                 .name("xmitm-capture".into())
-                .spawn(move || write_items(receiver, directory, summary, state, notification, log))
+                .spawn(move || {
+                    prune(&root, &summary.id, retention, &log);
+                    write_items(receiver, directory, summary, state, notification, log)
+                })
                 .ok()?
         };
         Some(Arc::new(CaptureSession {
@@ -134,6 +168,17 @@ impl CaptureSession {
         if let Some(sender) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = sender.send(item);
         }
+    }
+
+    /// Ended at a limit, so a new session can take over; not when stopped or when
+    /// writing failed.
+    pub fn is_renewable(&self) -> bool {
+        !self.is_active() && matches!(self.lock().ended, Some(EndReason::Duration | EndReason::Requests | EndReason::Bytes))
+    }
+
+    /// True the first time `key` is noted in this session.
+    pub fn note_once(&self, key: &str) -> bool {
+        self.lock().noted.insert(key.to_string())
     }
 
     /// False once a limit was reached; the first call to notice the deadline ends it.
@@ -180,6 +225,8 @@ impl CaptureSession {
                     let mut state = self.lock();
                     if matches!(state.ended, Some(EndReason::Stopped | EndReason::WriteFailed)) {
                         (false, false)
+                    } else if record.is_connection_record() {
+                        (true, false)
                     } else {
                         state.records += 1;
                         (true, state.ended.is_none() && state.records >= self.limits.requests)
@@ -327,6 +374,61 @@ fn write_items(
     }
 }
 
+/// Deletes the oldest ended sessions under `root` until what is left fits `retention`.
+/// Session ids begin with their start time, so their names sort oldest first; `current`
+/// and anything named after it stay.
+fn prune(root: &Path, current: &str, retention: Retention, log: &Logger) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    let mut sessions: Vec<(String, PathBuf, u64)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .map(|(name, path)| {
+            let size = directory_size(&path);
+            (name, path, size)
+        })
+        .collect();
+    sessions.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total: u64 = sessions.iter().map(|s| s.2).sum();
+    let mut count = sessions.len();
+    let mut removed = 0;
+    for (name, path, size) in sessions {
+        if total <= retention.bytes && count <= retention.sessions {
+            break;
+        }
+        if name.as_str() >= current || !has_ended(&path) {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total -= size;
+            count -= 1;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log(Level::Info, &format!("capture: removed {removed} old sessions, {count} left, {}MiB", total >> 20));
+    }
+}
+
+fn directory_size(path: &Path) -> u64 {
+    std::fs::read_dir(path)
+        .map(|entries| entries.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+        .unwrap_or(0)
+}
+
+/// Its summary has an end, or nothing in it changed for `ABANDONED_AFTER`.
+fn has_ended(path: &Path) -> bool {
+    let summary = std::fs::read(path.join(SUMMARY_FILE)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    if summary.as_ref().is_some_and(|s| s.get("endedAt").is_some()) {
+        return true;
+    }
+    let newest = std::fs::read_dir(path)
+        .map(|entries| entries.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max())
+        .ok()
+        .flatten();
+    newest.is_none_or(|t| t.elapsed().is_ok_and(|age| age >= ABANDONED_AFTER))
+}
+
 fn open_for_appending(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
@@ -387,6 +489,14 @@ pub enum Flag {
     /// A connection record: the server's certificate failed verification, and the app's
     /// handshake was failed in turn.
     UpstreamUntrusted,
+    /// A connection record: passed through, as many connections were decrypted already
+    /// as the memory budget allows and none closed in time.
+    TooManyConnections,
+    /// A connection record: passed through for lack of memory.
+    LowMemory,
+    /// A connection record: passed through, as the app offered no protocol the proxy
+    /// relays (its ALPN list is the record's protocol).
+    UnsupportedProtocol,
 }
 
 impl Flag {
@@ -397,7 +507,18 @@ impl Flag {
             Flag::Incomplete => "incomplete",
             Flag::Pinned => "pinned",
             Flag::UpstreamUntrusted => "upstreamUntrusted",
+            Flag::TooManyConnections => "tooManyConnections",
+            Flag::LowMemory => "lowMemory",
+            Flag::UnsupportedProtocol => "unsupportedProtocol",
         }
+    }
+
+    /// Marks a record of the connection itself rather than of an exchange.
+    fn is_connection(self) -> bool {
+        matches!(
+            self,
+            Flag::Pinned | Flag::UpstreamUntrusted | Flag::TooManyConnections | Flag::LowMemory | Flag::UnsupportedProtocol
+        )
     }
 }
 
@@ -430,6 +551,10 @@ impl Record {
         }
         map.insert("flags".into(), Value::Array(self.flags.iter().map(|f| json!(f.name())).collect()));
         Value::Object(map)
+    }
+
+    pub fn is_connection_record(&self) -> bool {
+        self.flags.iter().any(|f| f.is_connection())
     }
 
     fn finish(&mut self, now: SystemTime) {
@@ -787,7 +912,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
         let limits = Limits { seconds: 60, requests: 1, bytes: 1 << 20 };
         let log: Logger = Arc::new(|_, _| {});
-        let session = CaptureSession::start(&root, limits, None, log).unwrap();
+        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
         assert!(session.offer(Action::Append { record_id: "1-0".into(), file: "1-0.request".into(), data: b"GET".to_vec() }));
         let mut a = Assembler::new(1, "s.test".into());
         a.consume(event(EventKind::RequestHead, 0, 0, b"GET / HTTP/1.1\r\n\r\n"), at(0));
@@ -810,12 +935,69 @@ mod tests {
         let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
         let limits = Limits { seconds: 60, requests: 10, bytes: 4 };
         let log: Logger = Arc::new(|_, _| {});
-        let session = CaptureSession::start(&root, limits, None, log).unwrap();
+        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
         let piece = |data: &[u8]| Action::Append { record_id: "1-0".into(), file: "1-0.response".into(), data: data.to_vec() };
         assert!(session.offer(piece(b"abc")));
         assert!(!session.offer(piece(b"de")));
         assert!(!session.is_active());
         session.stop(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn connection_records_do_not_count_toward_the_request_limit() {
+        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let limits = Limits { seconds: 60, requests: 1, bytes: 1 << 20 };
+        let log: Logger = Arc::new(|_, _| {});
+        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
+        let a = Assembler::new(1, "s.test".into());
+        let record = a.connection_record(Flag::TooManyConnections, at(0), at(1));
+        assert!(record.is_connection_record());
+        assert!(session.offer(Action::Record(record)));
+        assert!(session.is_active(), "a connection record is not a request");
+        assert!(session.note_once("pinned s.test") && !session.note_once("pinned s.test"));
+        session.stop(Duration::from_secs(2));
+        assert!(!session.is_renewable(), "a stopped session stays stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_that_reached_a_limit_can_be_renewed() {
+        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let limits = Limits { seconds: 60, requests: 10, bytes: 2 };
+        let log: Logger = Arc::new(|_, _| {});
+        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
+        assert!(!session.is_renewable());
+        assert!(!session.offer(Action::Append { record_id: "1-0".into(), file: "1-0.response".into(), data: vec![0; 3] }));
+        assert!(session.is_renewable());
+        session.stop(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_session_deletes_the_oldest_ended_ones_beyond_the_retention() {
+        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let old = |name: &str, ended: bool, size: usize| {
+            let directory = root.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let summary = if ended { json!({"id": name, "endedAt": "x"}) } else { json!({"id": name}) };
+            std::fs::write(directory.join(SUMMARY_FILE), summary.to_string()).unwrap();
+            std::fs::write(directory.join("1-0.response"), vec![0u8; size]).unwrap();
+        };
+        old("2026-01-01T000000Z-1", true, 3000);
+        old("2026-01-02T000000Z-1", false, 3000);
+        old("2026-01-03T000000Z-1", true, 3000);
+        old("2026-01-04T000000Z-1", true, 3000);
+        let log: Logger = Arc::new(|_, _| {});
+        let retention = Retention { bytes: 7000, sessions: 100 };
+        let session = CaptureSession::start(&root, Limits::default(), retention, None, log).unwrap();
+        session.stop(Duration::from_secs(2));
+        let mut left: Vec<String> =
+            std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        // The oldest ended one and the next ended one go; the one still being written
+        // (no end, just modified) and the newest stay.
+        assert_eq!(left, vec!["2026-01-02T000000Z-1".to_string(), "2026-01-04T000000Z-1".into(), session.id.clone()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

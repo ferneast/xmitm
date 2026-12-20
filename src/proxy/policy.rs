@@ -90,6 +90,10 @@ impl PinningTracker {
     /// Hosts remembered at most, so a session cannot grow the set without bound.
     pub const CAPACITY: usize = 256;
 
+    pub fn len(&self) -> usize {
+        self.pinned.len()
+    }
+
     pub fn is_pinned(&self, host: &str) -> bool {
         self.pinned.contains(&host.to_ascii_lowercase())
     }
@@ -118,12 +122,14 @@ pub enum Decision {
     /// No server name, or an ALPN list without a protocol the proxy relays.
     NotInterceptable,
     NotListed,
-    /// The app refused the proxy's certificate earlier in this session.
+    /// The app refused the proxy's certificate since the rules were last loaded.
     Pinned,
-    /// As many connections are decrypted as the memory budget allows.
+    /// As many connections are decrypted as the memory budget allows, and none closed
+    /// while the connection waited.
     Busy,
     LowMemory,
-    /// The capture session reached a limit.
+    /// The capture session was stopped, or failed to write; one that reached a limit is
+    /// followed by a new one instead.
     SessionOver,
 }
 

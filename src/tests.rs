@@ -935,15 +935,17 @@ fn the_header_matches_the_rust_side() {
     };
     let snapshot = fields("XmitmSnapshot");
     let u64s = snapshot.iter().take_while(|(t, _)| t == "uint64_t").count();
-    assert_eq!(u64s, 28);
+    assert_eq!(u64s, 37);
     assert!(snapshot[u64s..].iter().all(|(t, _)| t == "uint8_t"));
-    assert_eq!(snapshot.len(), 33);
-    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 28 * 8 + 8);
+    assert_eq!(snapshot.len(), 42);
+    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 37 * 8 + 8);
     assert_eq!(snapshot[0].1, "footprint");
     assert_eq!(snapshot[27].1, "certificates");
-    assert_eq!(snapshot[32].1, "failed");
+    assert_eq!(snapshot[36].1, "capture_sessions");
+    assert_eq!(snapshot[41].1, "failed");
     assert_eq!(std::mem::offset_of!(XmitmSnapshot, certificates), 27 * 8);
-    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 28 * 8 + 4);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, capture_sessions), 36 * 8);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 37 * 8 + 4);
 
     let names: Vec<String> = fields("XmitmConnectionInfo").into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["flow", "up", "down", "age_milliseconds", "port", "kind", "host[96]"]);

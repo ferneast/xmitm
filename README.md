@@ -27,7 +27,17 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
   bounded in bytes. Further limits pause reads while
   the engine's own heap, or the headroom below the process's memory limit, crosses a
   threshold; new connections are only forwarded when headroom is low. The thresholds
-  are derived from the limit the system reports for the process.
+  are derived from the limit the system reports for the process, or from
+  `memoryLimitMiB` where the system enforces none (macOS), and each can be set
+  outright.
+- **A bounded number of decrypted connections.** An idle decrypted connection keeps
+  its memory until it closes, so the number decrypted at once scales with the memory
+  limit (16 at 15 MiB). A connection that finds every slot taken waits up to two
+  seconds, and meanwhile the decrypted connection quiet longest (at least five seconds)
+  that has finished an exchange and has no other in progress is closed the way a server
+  closes an idle keep-alive connection: close_notify on HTTP/1.1, GOAWAY on HTTP/2. A
+  connection opened ahead of its first request is never closed this way. A connection
+  still without a slot is passed through, and logged and recorded as such.
 - **Zero-copy in both directions.** A read buffer can be lent to the proxy and is
   released through a callback when the proxy is done with it; a written buffer stays
   the proxy's until the host releases it.
@@ -37,7 +47,10 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
   memory.
 - **Capture files.** Decrypted requests and responses, HTTP/1.1 and HTTP/2, are written
   to a session directory: an index of JSON lines plus each message's head and body. A
-  slow disk truncates a body instead of holding a connection back.
+  slow disk truncates a body instead of holding a connection back. A connection to a
+  listed host that was not decrypted gets a record of its own saying why. A session
+  that reaches a limit is followed by a new one at the next decrypted connection, and
+  the oldest ended sessions are deleted to keep the directory within its retention.
 
 ## TLS
 
@@ -88,8 +101,14 @@ keys and values of the wrong type are ignored.
 | `http2` | Relay HTTP/2 when the server chooses it. | `true` |
 | `capture` | `none`, `heads` or `bodies`. | `bodies` |
 | `captureSeconds`, `captureRequests`, `captureMiB` | When a capture session ends. | 180, 100, 50 |
+| `captureRetainMiB`, `captureRetainSessions` | What the capture directory keeps, oldest ended sessions deleted first. | 200, 100 |
 | `captureNotification` | A Darwin notification posted when a session's index grows. | none |
+| `memoryLimitMiB` | The memory limit thresholds are derived from where the system reports none; headroom is counted below it. Ignored where the system has a limit. | 15 MiB assumed |
 | `forwardInFlightKiB` | The byte budget. | derived from the memory limit |
+| `maxDecrypts` | Connections decrypted at once. | derived from the memory limit |
+| `engineHeapMiB` | The engine heap at which decrypted connections stop reading. | derived from the memory limit |
+| `decryptFloorMiB`, `readFloorMiB` | Headroom below which new connections are not decrypted, and reads pause. | derived from the memory limit |
+| `leafCertificates` | Leaf certificates kept signed. | 16 |
 | `sendBufferKiB` | `SO_SNDBUF` of upstream sockets. | 1024 |
 | `workerThreads` | Runtime threads, 1 to 8. | 2 |
 

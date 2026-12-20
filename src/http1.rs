@@ -128,6 +128,17 @@ impl Http1 {
         self.capture = capture;
     }
 
+    /// No exchange in progress: nothing of a request or a response read but not yet
+    /// complete, no response awaited, and still HTTP.
+    pub(crate) fn is_between_exchanges(&self) -> bool {
+        self.request_phase == Phase::Head
+            && self.response_phase == Phase::Head
+            && self.request_head.is_empty()
+            && self.response_head.is_empty()
+            && self.awaiting_response.is_empty()
+            && !self.upgraded
+    }
+
     pub(crate) fn is_unparsed(&self) -> bool {
         self.request_phase == Phase::Unparsed || self.response_phase == Phase::Unparsed
     }

@@ -15,6 +15,7 @@ pub mod host;
 pub mod memory;
 pub mod policy;
 mod relay;
+mod slots;
 mod tls;
 pub mod upstream;
 
@@ -26,7 +27,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::ServerCertVerifier;
 use tokio::sync::mpsc;
@@ -41,11 +42,17 @@ use flow::{Kind, ReadResult, Slot};
 use host::{Close, Host, Level, WriteBuffer};
 use memory::{Available, Sample, Thresholds};
 use policy::{Decision, HostList, PinningTracker};
+use slots::{Acquired, Slots};
 
-/// Connections decrypted at once, at most.
-const MAX_DECRYPTS: usize = 16;
-/// Leaf certificates kept signed.
-const LEAF_CACHE: usize = 16;
+/// How long a connection waits for a decrypt slot before it is passed through. A
+/// decrypted connection the app closed holds its slot until the server has closed too:
+/// 80 to 380 ms on an iPhone 16 against speed.cloudflare.com.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
+/// A decrypted connection quiet for less than this is not asked to close for a new one.
+/// Longer than an app takes between the requests of one burst, so that the request it
+/// sends on a connection it keeps seldom crosses the proxy's close_notify: a POST that
+/// does is not retried.
+const MIN_IDLE: Duration = Duration::from_secs(5);
 /// How long `stop` waits for the runtime, and for the capture writer.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RULES_FILE: &str = "rules.json";
@@ -64,9 +71,20 @@ pub struct Stats {
     pub active_decrypts: u64,
     /// Port 443 connections whose hello was read and then passed through.
     pub passed_through: u64,
+    /// Of those, connections to listed hosts, by reason.
+    pub passed_busy: u64,
+    pub passed_low_memory: u64,
+    pub passed_unsupported: u64,
+    pub passed_pinned: u64,
+    pub passed_session_over: u64,
+    /// Connections that waited for a decrypt slot, and decrypted connections asked to
+    /// close for one.
+    pub slot_waits: u64,
+    pub evictions: u64,
     pub decrypt_failures: u64,
     pub pinned_hosts: u64,
     pub engine_pauses: u64,
+    pub capture_sessions: u64,
 }
 
 /// State the host's threads and the runtime share.
@@ -83,6 +101,7 @@ pub struct Shared {
     engine: Mutex<Option<Arc<Engine>>>,
     capture: Mutex<Option<Arc<CaptureSession>>>,
     thresholds: Thresholds,
+    available: Available,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -154,6 +173,8 @@ pub struct Options {
     pub heap: Heap,
     /// The port whose connections may be decrypted.
     pub decrypt_port: u16,
+    pub slot_wait: Duration,
+    pub min_idle: Duration,
 }
 
 impl Default for Options {
@@ -163,6 +184,8 @@ impl Default for Options {
             available: memory::system_available(),
             heap: Arc::new(|| crate::heap_stats().0),
             decrypt_port: 443,
+            slot_wait: SLOT_WAIT,
+            min_idle: MIN_IDLE,
         }
     }
 }
@@ -188,6 +211,7 @@ pub struct Snapshot {
     pub memory: Option<Sample>,
     pub available: Option<usize>,
     pub limit: usize,
+    pub max_decrypts: usize,
     pub stats: Stats,
     pub budget: BudgetSnapshot,
     /// The engine's heap now, and its peak since the last reset.
@@ -220,12 +244,18 @@ impl Proxy {
         config: &[u8],
         data_directory: PathBuf,
         authority: Option<Authority>,
-        options: Options,
+        mut options: Options,
     ) -> Result<Proxy, String> {
         let settings = Settings::parse(config);
+        // The system's limit where it has one (iOS); else the host's, with headroom
+        // counted below it (macOS); else the reference limit.
         let measured = memory::limit(&options.available);
-        let thresholds = Thresholds::new(measured);
-        let in_flight = settings.in_flight.unwrap_or(thresholds.in_flight);
+        let chosen = settings.memory_limit.filter(|_| measured.is_none());
+        if let Some(limit) = chosen {
+            options.available = memory::available_under(limit);
+        }
+        let thresholds = Thresholds::new(measured.or(chosen)).overridden(&settings.limits);
+        let in_flight = thresholds.in_flight;
         let shared = Arc::new(Shared {
             host,
             stopped: AtomicBool::new(false),
@@ -237,6 +267,7 @@ impl Proxy {
             engine: Mutex::new(None),
             capture: Mutex::new(None),
             thresholds,
+            available: options.available.clone(),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(settings.worker_threads)
@@ -256,12 +287,19 @@ impl Proxy {
         shared.log(
             Level::Info,
             &format!(
-                "start limit={}{} footprint={} inFlight={} readFloor={} decrypt={} sndbuf={}",
+                "start limit={}{} footprint={} inFlight={} readFloor={} decryptFloor={} engineHeap={} maxDecrypts={} decrypt={} sndbuf={}",
                 mib(thresholds.limit),
-                if measured.is_none() { " (assumed)" } else { "" },
+                match (measured, chosen) {
+                    (Some(_), _) => "",
+                    (None, Some(_)) => " (host)",
+                    (None, None) => " (assumed)",
+                },
                 footprint.map_or("-".into(), mib),
                 kib(in_flight),
                 mib(thresholds.read_floor),
+                mib(thresholds.decrypt_floor),
+                mib(thresholds.engine_heap),
+                thresholds.max_decrypts,
                 if hosts.is_empty() { "off".to_string() } else { format!("{} hosts, capture {:?}", hosts.len(), settings.capture) },
                 kib(settings.send_buffer),
             ),
@@ -310,8 +348,9 @@ impl Proxy {
         let shared = &self.shared;
         Snapshot {
             memory: memory::sample(),
-            available: memory::system_available()(),
+            available: (shared.available)(),
             limit: shared.thresholds.limit,
+            max_decrypts: shared.thresholds.max_decrypts,
             stats: *shared.stats(),
             budget: shared.budget.snapshot(),
             heap: crate::heap_stats(),
@@ -443,7 +482,9 @@ pub(crate) struct Ctx {
     pub settings: Settings,
     hosts: Mutex<HostList>,
     pinning: Mutex<PinningTracker>,
-    decrypt_slots: AtomicUsize,
+    pub slots: Slots,
+    /// Held while a capture session that reached a limit is replaced.
+    renewing: Mutex<()>,
     authority: Option<Authority>,
     verifier: Option<Arc<dyn ServerCertVerifier>>,
     available: Available,
@@ -454,12 +495,14 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     fn new(parts: CtxParts) -> Ctx {
+        let slots = Slots::new(parts.shared.thresholds.max_decrypts, parts.options.slot_wait, parts.options.min_idle);
         Ctx {
             shared: parts.shared,
             settings: parts.settings,
             hosts: Mutex::new(parts.hosts),
             pinning: Mutex::new(PinningTracker::default()),
-            decrypt_slots: AtomicUsize::new(0),
+            slots,
+            renewing: Mutex::new(()),
             authority: parts.authority,
             verifier: parts.options.verifier,
             available: parts.options.available,
@@ -504,9 +547,10 @@ impl Ctx {
             self.log(Level::Error, "decryption off, no CA");
             return;
         };
+        let leaves = self.settings.leaf_certificates;
         let engine = match &self.verifier {
-            Some(verifier) => Engine::with_verifier(&authority.key, &authority.common_name, LEAF_CACHE, verifier.clone()),
-            None => Engine::new(&authority.key, &authority.common_name, LEAF_CACHE),
+            Some(verifier) => Engine::with_verifier(&authority.key, &authority.common_name, leaves, verifier.clone()),
+            None => Engine::new(&authority.key, &authority.common_name, leaves),
         };
         let engine = match engine {
             Ok(engine) => Arc::new(engine),
@@ -517,21 +561,45 @@ impl Ctx {
         };
         *locked(&self.shared.engine) = Some(engine);
         if self.settings.capture != Capture::None {
-            let weak: Weak<Shared> = Arc::downgrade(&self.shared);
-            let log: capture::Logger = Arc::new(move |level, message| {
-                if let Some(shared) = weak.upgrade() {
-                    shared.log(level, message);
-                }
-            });
-            let root = self.data_directory.join("Capture");
-            let session = CaptureSession::start(
-                &root,
-                self.settings.capture_limits,
-                self.settings.capture_notification.clone(),
-                log,
-            );
-            *locked(&self.shared.capture) = session;
+            *locked(&self.shared.capture) = self.start_capture();
         }
+    }
+
+    fn start_capture(&self) -> Option<Arc<CaptureSession>> {
+        let weak: Weak<Shared> = Arc::downgrade(&self.shared);
+        let log: capture::Logger = Arc::new(move |level, message| {
+            if let Some(shared) = weak.upgrade() {
+                shared.log(level, message);
+            }
+        });
+        let root = self.data_directory.join("Capture");
+        let session = CaptureSession::start(
+            &root,
+            self.settings.capture_limits,
+            self.settings.capture_retention,
+            self.settings.capture_notification.clone(),
+            log,
+        );
+        if session.is_some() {
+            self.shared.stats().capture_sessions += 1;
+        }
+        session
+    }
+
+    /// True while a capture session is active, starting a new one when the last reached
+    /// a limit.
+    fn capture_continues(&self) -> bool {
+        let _renewing = locked(&self.renewing);
+        let Some(current) = self.shared.capture() else { return true };
+        if current.is_active() {
+            return true;
+        }
+        if !current.is_renewable() {
+            return false;
+        }
+        let Some(next) = self.start_capture() else { return false };
+        *locked(&self.shared.capture) = Some(next);
+        true
     }
 
     fn reload(&self) {
@@ -543,37 +611,57 @@ impl Ctx {
         let list = HostList::new(&hosts);
         self.log(Level::Info, &format!("rules reloaded: {} hosts", list.len()));
         *locked(&self.hosts) = list;
+        // The developer may have changed the app since a host refused the certificate.
+        let pinned = std::mem::take(&mut *locked(&self.pinning)).len();
+        if pinned > 0 {
+            self.log(Level::Info, &format!("pinned hosts forgotten: {pinned}"));
+        }
         self.ensure_decryption();
     }
 
-    /// `Intercept` takes a decrypt slot, which the caller gives back with `release_slot`.
+    pub fn is_listed(&self, host: &str) -> bool {
+        locked(&self.hosts).contains(host)
+    }
+
+    /// Everything but the decrypt slot, which `decrypt_slot` takes for an `Intercept`.
     pub fn admit(&self, hello: &Hello) -> Decision {
         let Some(name) = hello.server_name.as_deref().filter(|_| hello.interceptable_with(self.settings.http2)) else {
             return Decision::NotInterceptable;
         };
-        if !locked(&self.hosts).contains(name) {
+        if !self.is_listed(name) {
             return Decision::NotListed;
-        }
-        if self.shared.capture().is_some_and(|c| !c.is_active()) {
-            return Decision::SessionOver;
-        }
-        if (self.available)().is_some_and(|a| a < self.thresholds().decrypt_floor) {
-            return Decision::LowMemory;
         }
         if locked(&self.pinning).is_pinned(name) {
             return Decision::Pinned;
         }
-        let taken = self.decrypt_slots.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_DECRYPTS).then_some(n + 1)
-        });
-        if taken.is_err() {
-            return Decision::Busy;
+        if self.low_on_memory() {
+            return Decision::LowMemory;
+        }
+        // Last, so that only a connection that would be decrypted starts a new session.
+        if !self.capture_continues() {
+            return Decision::SessionOver;
         }
         Decision::Intercept
     }
 
-    pub fn release_slot(&self) {
-        let _ = self.decrypt_slots.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    pub fn low_on_memory(&self) -> bool {
+        (self.available)().is_some_and(|a| a < self.thresholds().decrypt_floor)
+    }
+
+    /// A decrypt slot: at once, or after waiting for one to be given back.
+    pub async fn decrypt_slot(&self) -> Acquired {
+        let shared = &self.shared;
+        let acquired = self
+            .slots
+            .acquire(|flow| {
+                let now = Instant::now();
+                shared.flows().get(&flow).map(|slot| now.saturating_duration_since(slot.last_active))
+            })
+            .await;
+        if !matches!(acquired, Acquired::Slot(_, None)) {
+            shared.stats().slot_waits += 1;
+        }
+        acquired
     }
 
     /// True when this marked the host pinned.

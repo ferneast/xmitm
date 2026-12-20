@@ -220,6 +220,8 @@ pub struct Conn {
     close_upstream_pending: bool,
     app_close_sent: bool,
     upstream_close_sent: bool,
+    /// The proxy closes both sides of an idle connection (`shutdown`).
+    shutting_down: bool,
     app_handshake_done: bool,
     pub(crate) plaintext_up: u64,
     pub(crate) plaintext_down: u64,
@@ -258,6 +260,7 @@ impl Conn {
             close_upstream_pending: false,
             app_close_sent: false,
             upstream_close_sent: false,
+            shutting_down: false,
             app_handshake_done: false,
             plaintext_up: 0,
             plaintext_down: 0,
@@ -689,6 +692,34 @@ impl Conn {
 
     // MARK: End of stream
 
+    /// An established HTTP/1.1 connection that has finished an exchange, with no other in
+    /// progress and nothing waiting to be written either way.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.state == State::Established
+            && self.http.responses > 0
+            && !self.h2
+            && !self.shutting_down
+            && !self.app_eof
+            && !self.upstream_eof
+            && self.http.is_between_exchanges()
+            && self.to_app.is_empty()
+            && self.to_upstream.is_empty()
+            && self.plain_to_app.is_empty()
+            && self.plain_to_upstream.is_empty()
+    }
+
+    /// Closes both sides of an idle connection, as a server ends an idle keep-alive
+    /// connection: close_notify each way, then `should_close` for both.
+    pub(crate) fn shutdown(&mut self) {
+        if self.state != State::Established || self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+        self.close_app_pending = true;
+        self.close_upstream_pending = true;
+        self.flush();
+    }
+
     pub fn eof(&mut self, from: Side) {
         let result = self.handle_eof(from);
         if let Err(f) = result {
@@ -783,8 +814,10 @@ impl Conn {
             State::Failed => self.pending(to) == 0,
             State::Passthrough | State::Hello | State::Decide => false,
             State::Handshake | State::Established => match to {
-                Side::App => self.upstream_eof && self.app_close_sent && self.to_app.is_empty(),
-                Side::Upstream => self.app_eof && self.upstream_close_sent && self.to_upstream.is_empty(),
+                Side::App => (self.upstream_eof || self.shutting_down) && self.app_close_sent && self.to_app.is_empty(),
+                Side::Upstream => {
+                    (self.app_eof || self.shutting_down) && self.upstream_close_sent && self.to_upstream.is_empty()
+                }
             },
         }
     }

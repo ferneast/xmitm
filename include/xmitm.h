@@ -92,6 +92,18 @@ typedef struct {
     uint64_t engine_heap_peak; // since the last reset
     uint64_t engine_pauses;
     uint64_t certificates; // leaf certificates signed
+    uint64_t max_decrypts; // connections decrypted at once, at most
+    uint64_t slot_waits;   // connections that waited for a decrypt slot
+    uint64_t evictions;    // idle decrypted connections closed for a waiting one
+    // Connections to listed hosts passed through, by reason: every slot stayed taken,
+    // memory was low, the app offered no protocol the proxy relays, the app pinned its
+    // certificate, the capture session ended for good.
+    uint64_t passed_busy;
+    uint64_t passed_low_memory;
+    uint64_t passed_unsupported;
+    uint64_t passed_pinned;
+    uint64_t passed_session_over;
+    uint64_t capture_sessions; // started, a new one each time the last reached a limit
     uint8_t has_memory;
     uint8_t has_available;
     uint8_t decrypting; // the decrypt list has entries and the CA made an engine

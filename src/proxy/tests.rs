@@ -18,7 +18,7 @@ use http::{HeaderMap, HeaderValue, Request, Response};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use rustls::client::WebPkiServerVerifier;
-use rustls::{NamedGroup, ServerConfig, ServerConnection, StreamOwned};
+use rustls::{ClientConnection, NamedGroup, ServerConfig, ServerConnection, StreamOwned};
 use serde_json::Value;
 
 use super::flow::{Chunk, HostBuffer, ReadResult};
@@ -152,6 +152,10 @@ struct Setup {
     /// The CA upstream certificates must chain to.
     upstream_ca: Option<Ca>,
     decrypt_port: u16,
+    /// In place of the default wait for a decrypt slot, and quiet time before an idle
+    /// decrypted connection may be closed for a new one.
+    slot_wait: Option<Duration>,
+    min_idle: Option<Duration>,
 }
 
 impl Harness {
@@ -170,8 +174,15 @@ impl Harness {
                 as Arc<dyn rustls::client::danger::ServerCertVerifier>
         });
         let config = if setup.config.is_null() { serde_json::json!({}) } else { setup.config };
-        let options =
-            Options { verifier, available: Arc::new(|| None), heap: Arc::new(|| 0), decrypt_port: setup.decrypt_port };
+        let defaults = Options::default();
+        let options = Options {
+            verifier,
+            available: Arc::new(|| None),
+            heap: Arc::new(|| 0),
+            decrypt_port: setup.decrypt_port,
+            slot_wait: setup.slot_wait.unwrap_or(defaults.slot_wait),
+            min_idle: setup.min_idle.unwrap_or(defaults.min_idle),
+        };
         let proxy = Proxy::start(
             Box::new(host.clone()),
             &serde_json::to_vec(&config).unwrap(),
@@ -215,10 +226,18 @@ impl Harness {
 
     /// Stops the proxy, which ends the capture session, and returns its directory.
     fn capture_directory(&self) -> PathBuf {
+        let mut sessions = self.capture_directories();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        sessions.remove(0)
+    }
+
+    /// Stops the proxy and returns every capture session's directory, oldest first.
+    fn capture_directories(&self) -> Vec<PathBuf> {
         self.proxy.stop();
         let root = self.directory.join("Capture");
-        let entry = std::fs::read_dir(&root).unwrap().next().expect("a capture session").unwrap();
-        entry.path()
+        let mut sessions: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        sessions.sort();
+        sessions
     }
 }
 
@@ -336,6 +355,65 @@ fn https_origin(ca: &Ca, cn: &str) -> u16 {
     port
 }
 
+/// Like `https_origin`, but answers every request on a connection and keeps it open
+/// until the client closes.
+fn keep_alive_origin(ca: &Ca, cn: &str) -> u16 {
+    let p = Arc::new(provider());
+    let minter = Arc::new(LeafMinter::new(&ca.key, cn, 4, &p).unwrap());
+    let mut config = ServerConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(minter);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let config = config.clone();
+            thread::spawn(move || {
+                let _ = serve_keep_alive(config, stream);
+            });
+        }
+    });
+    port
+}
+
+fn serve_keep_alive(config: Arc<ServerConfig>, stream: TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let conn = ServerConnection::new(config).map_err(io::Error::other)?;
+    let mut tls = StreamOwned::new(conn, stream);
+    let mut pending = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        if let Some((head_end, length)) = request_extent(&pending) {
+            if pending.len() >= head_end + length {
+                let answer = answer_for(&pending[head_end..head_end + length]);
+                pending.drain(..head_end + length);
+                write!(tls, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}", answer.len())?;
+                tls.flush()?;
+                continue;
+            }
+        }
+        let n = tls.read(&mut buffer)?;
+        if n == 0 {
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            return Ok(());
+        }
+        pending.extend_from_slice(&buffer[..n]);
+    }
+}
+
+/// Where a message's head ends, and its Content-Length, once the head is complete.
+fn request_extent(data: &[u8]) -> Option<(usize, usize)> {
+    let head_end = data.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok());
+    Some((head_end, length.unwrap_or(0)))
+}
+
 fn serve_https(config: Arc<ServerConfig>, stream: TcpStream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(20)))?;
     let conn = ServerConnection::new(config).map_err(io::Error::other)?;
@@ -398,6 +476,35 @@ fn https_request(app: UnixStream, ca: &Ca, body: &[u8]) -> io::Result<Exchange> 
     tls.flush()?;
     tls.sock.shutdown(Shutdown::Write)?;
     Ok(Exchange { response: String::from_utf8_lossy(&response).into_owned(), group })
+}
+
+type AppStream = StreamOwned<ClientConnection, UnixStream>;
+
+/// One exchange on a connection the app keeps open; returns the response's body.
+fn keep_alive_exchange(tls: &mut AppStream, body: &[u8]) -> io::Result<String> {
+    let head = format!("POST /upload HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {}\r\n\r\n", body.len());
+    tls.write_all(head.as_bytes())?;
+    tls.write_all(body)?;
+    tls.flush()?;
+    read_response(tls)
+}
+
+/// A response's body, read as far as its Content-Length.
+fn read_response(tls: &mut AppStream) -> io::Result<String> {
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        if let Some((head_end, length)) = request_extent(&response) {
+            if response.len() >= head_end + length {
+                return Ok(String::from_utf8_lossy(&response[head_end..head_end + length]).into_owned());
+            }
+        }
+        let n = tls.read(&mut buffer)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed mid-response"));
+        }
+        response.extend_from_slice(&buffer[..n]);
+    }
 }
 
 fn answer_for(body: &[u8]) -> String {
@@ -480,6 +587,7 @@ fn decrypts_and_captures_with_post_quantum_on_both_sides() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let body = pattern(64 * 1024, 7);
@@ -525,6 +633,7 @@ fn a_host_that_pins_is_passed_through_from_then_on() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     // The app trusts only the origin's CA, as a pinning app trusts only its own key.
@@ -536,13 +645,165 @@ fn a_host_that_pins_is_passed_through_from_then_on() {
     assert!(exchange.response.ends_with(&answer_for(b"second")));
     let stats = harness.stats();
     assert_eq!((stats.decrypted, stats.passed_through, stats.decrypt_failures), (1, 1, 1));
+    assert_eq!(stats.passed_pinned, 1);
+
+    // A reload forgets it: the developer may have changed the app meanwhile.
+    harness.proxy.reload();
+    let refused = https_request(harness.open(None, port), &trusted_by_app, b"third");
+    assert!(refused.is_err(), "the host is decrypted again after a reload");
+    wait_until(|| harness.stats().pinned_hosts == 2);
 
     let directory = harness.capture_directory();
     let records = records(&directory);
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0]["id"], "1-connection");
+    // The connection passed through between them adds no record of its own.
+    let ids: Vec<&str> = records.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["1-connection", "3-connection"], "{records:?}");
     assert_eq!(records[0]["method"], "CONNECT");
     assert_eq!(records[0]["flags"], serde_json::json!(["pinned"]));
+}
+
+#[test]
+fn an_idle_decrypted_connection_is_closed_for_one_waiting_for_its_slot() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = keep_alive_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "evict",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+            min_idle: Some(Duration::ZERO),
+            ..Setup::default()
+        },
+    );
+    let mut first = StreamOwned::new(app_client(&ca, &AppOptions::default()), harness.open(None, port));
+    assert_eq!(keep_alive_exchange(&mut first, b"one").unwrap(), answer_for(b"one"));
+    wait_until(|| harness.stats().active_decrypts == 1);
+
+    let second = harness.open(None, port);
+    let mut second = StreamOwned::new(app_client(&ca, &AppOptions::default()), second);
+    assert_eq!(keep_alive_exchange(&mut second, b"two").unwrap(), answer_for(b"two"));
+    // The first was closed in order: close_notify, then the end of the stream.
+    let mut rest = Vec::new();
+    first.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
+    wait_until(|| harness.closes().contains(&(1, Close::Normal)));
+}
+
+#[test]
+fn a_connection_yet_to_send_its_first_request_keeps_its_slot() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = keep_alive_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let harness = Harness::start(
+        "fresh",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+            slot_wait: Some(Duration::from_millis(300)),
+            min_idle: Some(Duration::ZERO),
+        },
+    );
+    // Opened ahead of its request, as an app with a connection pool does.
+    let mut first = StreamOwned::new(app_client(&ca, &AppOptions::default()), harness.open(None, port));
+    while first.conn.is_handshaking() {
+        first.conn.complete_io(&mut first.sock).unwrap();
+    }
+    wait_until(|| harness.stats().active_decrypts == 1);
+
+    let mut second = StreamOwned::new(app_client(&trusted_by_app, &AppOptions::default()), harness.open(None, port));
+    assert_eq!(keep_alive_exchange(&mut second, b"direct").unwrap(), answer_for(b"direct"));
+    drop(second);
+    assert_eq!(keep_alive_exchange(&mut first, b"later").unwrap(), answer_for(b"later"));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (1, 0, 1, 1));
+}
+
+#[test]
+fn a_busy_connection_keeps_its_slot_and_the_next_is_passed_through_and_recorded() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = keep_alive_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let harness = Harness::start(
+        "busy",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+            slot_wait: Some(Duration::from_millis(300)),
+            min_idle: Some(Duration::ZERO),
+        },
+    );
+    // Half a request body: an exchange in progress.
+    let mut first = StreamOwned::new(app_client(&ca, &AppOptions::default()), harness.open(None, port));
+    let head = format!("POST /upload HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 10\r\n\r\n");
+    first.write_all(head.as_bytes()).unwrap();
+    first.write_all(b"01234").unwrap();
+    first.flush().unwrap();
+    let up = || harness.proxy.connections().iter().find(|c| c.flow == 1).map_or(0, |c| c.up);
+    let mut seen = 0;
+    while seen == 0 || up() != seen {
+        seen = up();
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Passed through: the app sees the origin's own certificate.
+    let mut second = StreamOwned::new(app_client(&trusted_by_app, &AppOptions::default()), harness.open(None, port));
+    assert_eq!(keep_alive_exchange(&mut second, b"direct").unwrap(), answer_for(b"direct"));
+    drop(second);
+    first.write_all(b"56789").unwrap();
+    first.flush().unwrap();
+    assert_eq!(read_response(&mut first).unwrap(), answer_for(b"0123456789"));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (1, 0, 1, 1));
+
+    drop(first);
+    let directory = harness.capture_directory();
+    let records = records(&directory);
+    let connection = records.iter().find(|r| r["id"] == "2-connection").expect("a record of the passed-through connection");
+    assert_eq!(connection["method"], "CONNECT");
+    assert_eq!(connection["flags"], serde_json::json!(["tooManyConnections"]));
+    assert!(records.iter().any(|r| r["id"] == "1-0" && r["status"] == 200), "{records:?}");
+}
+
+#[test]
+fn a_capture_session_at_its_limit_is_followed_by_a_new_one() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "renew",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "captureRequests": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+            ..Setup::default()
+        },
+    );
+    for (i, body) in [b"first".as_slice(), b"second"].into_iter().enumerate() {
+        let exchange = https_request(harness.open(None, port), &ca, body).unwrap();
+        assert!(exchange.response.ends_with(&answer_for(body)));
+        harness.wait_for_closes(i + 1);
+    }
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.passed_session_over, stats.capture_sessions), (2, 0, 2));
+    let sessions = harness.capture_directories();
+    assert_eq!(sessions.len(), 2);
+    let summary = |d: &Path| -> Value { serde_json::from_slice(&std::fs::read(d.join("session.json")).unwrap()).unwrap() };
+    assert_eq!(summary(&sessions[0])["endReason"], "requests");
+    assert_eq!(summary(&sessions[1])["endReason"], "requests");
+    assert_eq!(records(&sessions[0]).len(), 1);
+    assert_eq!(records(&sessions[1]).len(), 1);
 }
 
 fn origin_ca_copy(ca: &Ca) -> Ca {
@@ -562,6 +823,7 @@ fn hosts_not_listed_are_passed_through_and_rules_reload() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
@@ -619,6 +881,7 @@ fn concurrent_decrypted_uploads_arrive_whole_within_a_small_budget() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let ca = Arc::new(ca);
@@ -825,6 +1088,7 @@ fn relays_http2_streams_with_trailers_and_captures_them() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let bodies: Vec<Vec<u8>> = (0..4).map(|i| pattern(256 * 1024, 20 + i)).collect();
@@ -870,6 +1134,7 @@ fn answers_421_for_a_request_to_another_host_and_relays_the_rest() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let session = app_client(&ca, &AppOptions::default());
@@ -914,6 +1179,7 @@ fn with_http2_on_a_server_without_it_is_relayed_as_http11() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let body = pattern(32 * 1024, 9);
@@ -941,6 +1207,7 @@ fn concurrent_http2_streams_arrive_whole_within_a_small_budget() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     let connections: Vec<_> = (0..4u8)
@@ -977,6 +1244,7 @@ fn concurrent_http2_downloads_arrive_whole_within_a_small_budget() {
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             decrypt_port: port,
+            ..Setup::default()
         },
     );
     const SIZE: usize = 1024 * 1024;
@@ -1012,4 +1280,48 @@ fn concurrent_http2_downloads_arrive_whole_within_a_small_budget() {
     wait_until(|| harness.stats().active_decrypts == 0);
     assert_eq!(harness.stats().decrypt_failures, 0);
     wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
+}
+
+
+#[test]
+fn an_idle_http2_connection_is_sent_goaway_for_one_waiting_for_its_slot() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-evict",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+            min_idle: Some(Duration::ZERO),
+            ..Setup::default()
+        },
+    );
+    let first = harness.open(None, port);
+    runtime.block_on(async {
+        first.set_nonblocking(true).unwrap();
+        let first = tokio::net::UnixStream::from_std(first).unwrap();
+        let io = TlsStream::new(first, app_client(&ca, &AppOptions::default()), Vec::new(), Vec::new());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let body = pattern(1024, 3);
+        let request = Request::builder().method("POST").uri(format!("https://{HOST}/upload/0")).body(Fixed::new(body.clone(), None)).unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let (data, _) = collect(response.into_body()).await.unwrap();
+        assert_eq!(String::from_utf8(data).unwrap(), answer_for(&body));
+
+        // The app keeps its connection; the proxy's GOAWAY ends it once the next
+        // connection waits for the slot.
+        let second = harness.open(None, port);
+        let waiting = tokio::spawn(h2_app(second, app_client(&ca, &AppOptions::default()), vec![pattern(2048, 4)]));
+        tokio::time::timeout(Duration::from_secs(10), connection).await.unwrap().unwrap().unwrap();
+        drop(sender);
+        waiting.await.unwrap();
+    });
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
 }

@@ -1,22 +1,33 @@
 //! What the host's configuration (the profile's VendorConfig, as JSON) can set: the
-//! decrypt list until the app writes one, capture settings, and test knobs for measuring
-//! on a device.
+//! decrypt list until the app writes one, capture settings, memory limits for a host
+//! whose process is not limited the way an iOS extension is, and test knobs for
+//! measuring on a device.
 
 use serde_json::Value;
 
 use crate::http1::Capture;
-use crate::proxy::capture::Limits;
+use crate::proxy::capture::{Limits, Retention};
+use crate::proxy::memory::{Overrides, MEBIBYTE};
 use crate::proxy::upstream::DEFAULT_SEND_BUFFER;
 
 /// A send takes 0.1 to 0.6 ms in the kernel whatever its size, so one thread kept 16
 /// uploads starting together waiting a few milliseconds each; two did as well as four
 /// (iPhone 16, iOS 27.3).
 pub const DEFAULT_WORKER_THREADS: usize = 2;
+/// Leaf certificates kept signed.
+pub const DEFAULT_LEAF_CERTIFICATES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// Overrides the byte budget (`forwardInFlightKiB`).
-    pub in_flight: Option<usize>,
+    /// The memory the thresholds are scaled from where the system reports no limit, as
+    /// on macOS (`memoryLimitMiB`); headroom is then counted below it. Ignored where the
+    /// system has a limit of its own.
+    pub memory_limit: Option<usize>,
+    /// Thresholds set outright: the byte budget (`forwardInFlightKiB`), `engineHeapMiB`,
+    /// `decryptFloorMiB`, `readFloorMiB` and `maxDecrypts`.
+    pub limits: Overrides,
+    /// `leafCertificates`.
+    pub leaf_certificates: usize,
     /// `SO_SNDBUF` of upstream sockets (`sendBufferKiB`).
     pub send_buffer: usize,
     /// Runtime worker threads (`workerThreads`, 1 to 8).
@@ -31,6 +42,9 @@ pub struct Settings {
     pub capture: Capture,
     /// `captureSeconds`, `captureRequests`, `captureMiB`.
     pub capture_limits: Limits,
+    /// What the capture directory keeps of ended sessions (`captureRetainMiB`,
+    /// `captureRetainSessions`).
+    pub capture_retention: Retention,
     /// The Darwin notification posted when a capture session's index grows
     /// (`captureNotification`, set by the host).
     pub capture_notification: Option<String>,
@@ -39,13 +53,16 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            in_flight: None,
+            memory_limit: None,
+            limits: Overrides::default(),
+            leaf_certificates: DEFAULT_LEAF_CERTIFICATES,
             send_buffer: DEFAULT_SEND_BUFFER,
             worker_threads: DEFAULT_WORKER_THREADS,
             decrypt_hosts: Vec::new(),
             http2: true,
             capture: Capture::HeadsAndBodies,
             capture_limits: Limits::default(),
+            capture_retention: Retention::default(),
             capture_notification: None,
         }
     }
@@ -57,8 +74,17 @@ impl Settings {
         let mut settings = Settings::default();
         let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(json) else { return settings };
         let positive = |key: &str| map.get(key).and_then(number).filter(|n| *n > 0);
-        if let Some(kib) = positive("forwardInFlightKiB") {
-            settings.in_flight = Some(kib as usize * 1024);
+        let mib = |key: &str| positive(key).map(|n| n as usize * MEBIBYTE);
+        settings.memory_limit = mib("memoryLimitMiB");
+        settings.limits = Overrides {
+            in_flight: positive("forwardInFlightKiB").map(|kib| kib as usize * 1024),
+            decrypt_floor: mib("decryptFloorMiB"),
+            read_floor: mib("readFloorMiB"),
+            engine_heap: mib("engineHeapMiB"),
+            max_decrypts: positive("maxDecrypts").map(|n| n as usize),
+        };
+        if let Some(n) = positive("leafCertificates") {
+            settings.leaf_certificates = n as usize;
         }
         if let Some(kib) = positive("sendBufferKiB") {
             settings.send_buffer = kib as usize * 1024;
@@ -81,6 +107,12 @@ impl Settings {
         }
         if let Some(mib) = positive("captureMiB") {
             settings.capture_limits.bytes = mib << 20;
+        }
+        if let Some(mib) = positive("captureRetainMiB") {
+            settings.capture_retention.bytes = mib << 20;
+        }
+        if let Some(sessions) = positive("captureRetainSessions") {
+            settings.capture_retention.sessions = sessions as usize;
         }
         settings.capture_notification =
             map.get("captureNotification").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
@@ -116,7 +148,7 @@ mod tests {
             "capture": "heads", "captureSeconds": 30, "captureRequests": 0, "captureMiB": 5,
             "captureNotification": "x.capture", "workerThreads": 20, "http2": false, "unknown": true}"#;
         let s = Settings::parse(json);
-        assert_eq!(s.in_flight, Some(512 * 1024));
+        assert_eq!(s.limits.in_flight, Some(512 * 1024));
         assert_eq!(s.send_buffer, 256 * 1024);
         assert_eq!(s.decrypt_hosts, vec!["a.test", "*.b.test"]);
         assert_eq!(s.capture, Capture::Heads);
@@ -125,6 +157,28 @@ mod tests {
         assert_eq!(s.worker_threads, 8);
         assert!(!s.http2);
         assert!(Settings::default().http2);
+        assert_eq!(s.memory_limit, None);
+        assert_eq!(s.leaf_certificates, DEFAULT_LEAF_CERTIFICATES);
+    }
+
+    #[test]
+    fn reads_the_limits_a_mac_host_sets() {
+        let json = br#"{"memoryLimitMiB": 512, "maxDecrypts": 128, "engineHeapMiB": 64, "decryptFloorMiB": 32,
+            "readFloorMiB": 16.0, "leafCertificates": 256, "captureRetainMiB": 1024, "captureRetainSessions": 20}"#;
+        let s = Settings::parse(json);
+        assert_eq!(s.memory_limit, Some(512 * MEBIBYTE));
+        assert_eq!(
+            s.limits,
+            Overrides {
+                in_flight: None,
+                decrypt_floor: Some(32 * MEBIBYTE),
+                read_floor: Some(16 * MEBIBYTE),
+                engine_heap: Some(64 * MEBIBYTE),
+                max_decrypts: Some(128),
+            }
+        );
+        assert_eq!(s.leaf_certificates, 256);
+        assert_eq!(s.capture_retention, Retention { bytes: 1024 << 20, sessions: 20 });
     }
 
     #[test]

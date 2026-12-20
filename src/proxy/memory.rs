@@ -8,6 +8,11 @@ pub const MEBIBYTE: usize = 1 << 20;
 /// running iOS 27.3; a device with another limit gets every threshold scaled by the
 /// same ratio.
 pub const REFERENCE_LIMIT: usize = 15 * MEBIBYTE;
+/// Connections decrypted at once under the reference limit. An idle decrypted HTTP/1.1
+/// connection holds about 53 KiB of the engine's heap after its handshake and 90 to
+/// 100 KiB once it has carried a request, until it closes; 16 of them leave most of the
+/// 4 MiB heap threshold to data in flight (iPhone 16, iOS 27.3).
+const REFERENCE_DECRYPTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
@@ -22,21 +27,47 @@ pub struct Thresholds {
     pub read_floor: usize,
     /// What the engine's heap may hold before decrypting connections stop reading.
     pub engine_heap: usize,
+    /// Connections decrypted at once.
+    pub max_decrypts: usize,
 }
 
 impl Thresholds {
     /// None or zero falls back to the reference limit.
     pub fn new(limit: Option<usize>) -> Thresholds {
         let limit = limit.filter(|l| *l > 0).unwrap_or(REFERENCE_LIMIT);
-        let scaled = |mib: usize| ((mib * MEBIBYTE) as f64 * limit as f64 / REFERENCE_LIMIT as f64).round() as usize;
+        let ratio = limit as f64 / REFERENCE_LIMIT as f64;
+        let scaled = |mib: usize| ((mib * MEBIBYTE) as f64 * ratio).round() as usize;
         Thresholds {
             limit,
             in_flight: scaled(2),
             decrypt_floor: scaled(4),
             read_floor: scaled(2),
             engine_heap: scaled(4),
+            max_decrypts: ((REFERENCE_DECRYPTS as f64 * ratio).round() as usize).max(1),
         }
     }
+
+    /// The host's explicit values, each in place of the scaled one.
+    pub fn overridden(mut self, overrides: &Overrides) -> Thresholds {
+        let pick = |value: Option<usize>, default: usize| value.unwrap_or(default);
+        self.in_flight = pick(overrides.in_flight, self.in_flight);
+        self.decrypt_floor = pick(overrides.decrypt_floor, self.decrypt_floor);
+        self.read_floor = pick(overrides.read_floor, self.read_floor);
+        self.engine_heap = pick(overrides.engine_heap, self.engine_heap);
+        self.max_decrypts = pick(overrides.max_decrypts, self.max_decrypts);
+        self
+    }
+}
+
+/// Thresholds the host sets outright, for a process whose memory is not limited the way
+/// an iOS extension's is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub in_flight: Option<usize>,
+    pub decrypt_floor: Option<usize>,
+    pub read_floor: Option<usize>,
+    pub engine_heap: Option<usize>,
+    pub max_decrypts: Option<usize>,
 }
 
 /// How much the footprint can still grow before jetsam. None where the call does not
@@ -58,6 +89,12 @@ fn available() -> Option<usize> {
 #[cfg(not(target_os = "ios"))]
 fn available() -> Option<usize> {
     None
+}
+
+/// Headroom under a limit the host chose, where the system enforces none (macOS): the
+/// limit minus the footprint now.
+pub fn available_under(limit: usize) -> Available {
+    Arc::new(move || Some(limit.saturating_sub(sample()?.footprint as usize)))
 }
 
 /// How often a paused connection looks at the headroom again.
@@ -154,10 +191,30 @@ mod tests {
         let reference = Thresholds::new(None);
         assert_eq!(reference.in_flight, 2 * MEBIBYTE);
         assert_eq!(reference.decrypt_floor, 4 * MEBIBYTE);
+        assert_eq!(reference.max_decrypts, 16);
         let double = Thresholds::new(Some(30 * MEBIBYTE));
         assert_eq!(double.in_flight, 4 * MEBIBYTE);
         assert_eq!(double.read_floor, 4 * MEBIBYTE);
+        assert_eq!(double.max_decrypts, 32);
+        assert_eq!(Thresholds::new(Some(MEBIBYTE)).max_decrypts, 1);
         assert_eq!(Thresholds::new(Some(0)), reference);
+    }
+
+    #[test]
+    fn explicit_values_replace_the_scaled_ones() {
+        let overrides = Overrides { max_decrypts: Some(64), engine_heap: Some(32 * MEBIBYTE), ..Overrides::default() };
+        let t = Thresholds::new(Some(256 * MEBIBYTE)).overridden(&overrides);
+        assert_eq!((t.max_decrypts, t.engine_heap), (64, 32 * MEBIBYTE));
+        assert_eq!(t.decrypt_floor, Thresholds::new(Some(256 * MEBIBYTE)).decrypt_floor);
+    }
+
+    #[test]
+    fn a_chosen_limit_gives_headroom_below_it() {
+        // Other tests allocate meanwhile, so the footprint moves between the samples.
+        let footprint = sample().unwrap().footprint as usize;
+        let available = available_under(footprint + 100 * MEBIBYTE)().unwrap();
+        assert!(available.abs_diff(100 * MEBIBYTE) < 30 * MEBIBYTE, "{available}");
+        assert_eq!(available_under(0)(), Some(0));
     }
 
     #[test]
