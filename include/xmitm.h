@@ -1,24 +1,28 @@
-// xmitm: sans-IO TLS interception for HTTPS debugging proxies.
+// xmitm: a TLS-intercepting proxy for HTTPS debugging, for a host that owns the app's
+// side of each connection (an App Proxy's flows, say) and nothing else.
 //
-// The caller owns every socket. It feeds the bytes it read from either side of a
-// connection into an XmitmConn and writes out what the connection has pending for
-// each side. Nothing here spawns a thread or touches the network.
+// The host hands over each new flow by id. The proxy runs on threads of its own: it
+// decides between forwarding and decrypting, connects upstream, keeps memory within a
+// byte budget, terminates TLS on both sides, frames HTTP/1.1 and writes capture files.
+// What it needs from the host are three operations on a flow, asked for through
+// callbacks: read once, write a buffer, close. The host performs them and reports each
+// completion with xmitm_flow_read_done or xmitm_flow_write_done.
 //
-// A connection's life:
-//   1. xmitm_conn_new, then feed the app's bytes until the state leaves HELLO.
-//   2. DECIDE: read xmitm_conn_hello / xmitm_conn_server_name. To intercept, connect
-//      the upstream and call xmitm_conn_intercept; otherwise call
-//      xmitm_conn_passthrough, take what is pending for the upstream (the app's bytes,
-//      unchanged) and relay the rest of the connection yourself.
-//      PASSTHROUGH can also be reached straight from HELLO, for bytes that are not a
-//      TLS ClientHello.
-//   3. HANDSHAKE, then ESTABLISHED: feed both sides, take output for both sides,
-//      report each side's end of stream, and close a side's write half once
-//      xmitm_conn_should_close says so.
+// Rules:
+//   - The host allocates flow ids, puts the flow where its callbacks can find it, and
+//     only then calls xmitm_flow_new.
+//   - A flow has at most one read and one write in progress.
+//   - Callbacks may run on any thread, the proxy's own included. They must only start
+//     the operation, never wait for it.
+//   - Completions may be reported from any thread, from inside a callback too.
+//   - A written buffer belongs to the proxy: release it with xmitm_buffer_release once
+//     the host no longer needs the bytes (a Data deallocator, say). It stays counted in
+//     the proxy's byte budget until then. Releasing does not need the proxy to exist.
+//   - After a close with XMITM_CLOSE_NORMAL or XMITM_CLOSE_ERROR the id is not used again.
+//   - No callback is made once xmitm_proxy_stop returns.
 //
-// One XmitmConn must not be used from two threads at once; an XmitmEngine may be.
-// Every function catches panics: a panic fails its connection with
-// XMITM_ERROR_INTERNAL and the process carries on.
+// Every function catches panics. A panic in one connection closes that flow; a failure
+// of the proxy's thread sets `failed` in the snapshot.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -27,88 +31,83 @@
 extern "C" {
 #endif
 
-typedef struct XmitmEngine XmitmEngine;
-typedef struct XmitmConn XmitmConn;
+typedef struct XmitmProxy XmitmProxy;
 
-// Sides: where bytes came from (feed, eof) or where they go (pending, take, should_close).
-#define XMITM_SIDE_APP 0      // the proxied app (the engine is its TLS server)
-#define XMITM_SIDE_UPSTREAM 1 // the real server (the engine is its TLS client)
+#define XMITM_CLOSE_WRITE 0  // the server finished sending: close the write side only
+#define XMITM_CLOSE_NORMAL 1 // both directions are done
+#define XMITM_CLOSE_ERROR 2  // the connection failed
 
-#define XMITM_STATE_HELLO 0       // reading the app's ClientHello
-#define XMITM_STATE_DECIDE 1      // ClientHello read: intercept or pass through
-#define XMITM_STATE_HANDSHAKE 2   // handshaking, the upstream first
-#define XMITM_STATE_ESTABLISHED 3 // both handshakes done
-#define XMITM_STATE_PASSTHROUGH 4 // take what is pending for the upstream, then relay raw bytes
-#define XMITM_STATE_FAILED 5      // see xmitm_conn_error; close both sides once output is taken
+#define XMITM_LOG_DEBUG 1 // the only level whose messages name hosts or addresses
+#define XMITM_LOG_INFO 2
+#define XMITM_LOG_ERROR 3
 
-#define XMITM_ERROR_NONE 0
-#define XMITM_ERROR_APP_TLS 1
-#define XMITM_ERROR_UPSTREAM_TLS 2
-#define XMITM_ERROR_UPSTREAM_CERTIFICATE 3 // the server's certificate did not verify
-#define XMITM_ERROR_UPSTREAM_CLOSED 4      // the server closed during its handshake
-#define XMITM_ERROR_APP_CLOSED 5           // the app closed before its handshake finished
-#define XMITM_ERROR_USAGE 6                // a call out of order
-#define XMITM_ERROR_INTERNAL 7             // a panic inside the engine
+#define XMITM_READ_DATA 0 // bytes and length hold the data
+#define XMITM_READ_END 1  // the app closed its sending side
+// A negative status is a read error.
 
-// Evidence that the app refused the engine's certificate (certificate pinning).
-#define XMITM_PINNING_NONE 0
-#define XMITM_PINNING_ALERT 1               // bad_certificate, unknown_ca or certificate_unknown
-#define XMITM_PINNING_CLOSED_IN_HANDSHAKE 2 // closed after receiving the certificate
-#define XMITM_PINNING_CLOSED_WITHOUT_DATA 3 // finished the handshake, closed without sending;
-                                            // also what an unused preconnection looks like
-
-// What xmitm_conn_intercept copies out as events.
-#define XMITM_CAPTURE_NONE 0
-#define XMITM_CAPTURE_HEADS 1
-#define XMITM_CAPTURE_HEADS_AND_BODIES 2
-
-#define XMITM_EVENT_REQUEST_HEAD 1  // data: request line and headers, through the blank line
-#define XMITM_EVENT_REQUEST_BODY 2  // data: body bytes, transfer coding removed, content coding kept
-#define XMITM_EVENT_REQUEST_END 3
-#define XMITM_EVENT_RESPONSE_HEAD 4 // data: status line and headers; status is set
-#define XMITM_EVENT_RESPONSE_BODY 5
-#define XMITM_EVENT_RESPONSE_END 6
-#define XMITM_EVENT_UPGRADED 7      // the connection switched protocols; nothing after is framed
-
-// ALPN codes in XmitmConnStats.
-#define XMITM_ALPN_NONE 0
-#define XMITM_ALPN_HTTP11 1
-#define XMITM_ALPN_H2 2
+#define XMITM_KIND_OPENING 0 // connecting, or reading the ClientHello
+#define XMITM_KIND_FORWARD 1
+#define XMITM_KIND_DECRYPT 2
 
 typedef struct {
-    uint8_t has_server_name;
-    uint8_t offers_alpn;
-    uint8_t offers_http11;
-    uint8_t offers_h2;
-    uint8_t offers_post_quantum; // X25519MLKEM768 among its groups
-    uint8_t interceptable;       // a server name and a protocol the engine relays
-} XmitmHello;
+    void *context;
+    // Read the flow once; report with xmitm_flow_read_done.
+    void (*read)(void *context, uint64_t flow);
+    // Write `length` bytes at `bytes`; report with xmitm_flow_write_done (0, or a
+    // negative error), and release `buffer` once the bytes are no longer needed.
+    void (*write)(void *context, uint64_t flow, const uint8_t *bytes, size_t length, void *buffer);
+    // how: XMITM_CLOSE_*.
+    void (*close)(void *context, uint64_t flow, uint8_t how);
+    // level: XMITM_LOG_*. The message is UTF-8, not NUL-terminated.
+    void (*log)(void *context, uint8_t level, const char *message, size_t length);
+} XmitmHost;
 
 typedef struct {
-    uint64_t requests;       // HTTP/1.1 request heads seen
-    uint64_t responses;      // final response heads seen
-    uint64_t plaintext_up;   // decrypted bytes, app to server
-    uint64_t plaintext_down; // decrypted bytes, server to app
-    int32_t last_status;     // 0 until a response
-    uint16_t app_group;      // TLS NamedGroup negotiated with the app, 0 until known
-    uint16_t upstream_group; // e.g. 0x11EC X25519MLKEM768, 0x001D X25519
-    uint16_t app_version;    // 0x0304 TLS 1.3, 0x0303 TLS 1.2
-    uint16_t upstream_version;
-    uint8_t app_alpn;        // XMITM_ALPN_*
-    uint8_t upstream_alpn;
-    uint8_t state;           // XMITM_STATE_*
-    uint8_t pinning;         // XMITM_PINNING_*
-    uint8_t http_unparsed;   // framing stopped; bytes are still relayed
-    uint8_t upgraded;        // a protocol switch (101, or a successful CONNECT)
-} XmitmConnStats;
+    // The process, as jetsam counts it (valid when has_memory).
+    uint64_t footprint;
+    uint64_t kernel_peak; // the kernel's high-water mark of the footprint
+    uint64_t internal_bytes;
+    uint64_t network;
+    uint64_t available; // headroom before jetsam (valid when has_available)
+    uint64_t limit;     // the limit the thresholds were derived from
+    uint64_t flows_active;
+    uint64_t flows_total;
+    uint64_t upstream_failures;
+    uint64_t bytes_up;   // app to server
+    uint64_t bytes_down; // server to app
+    uint64_t largest_app_read;
+    uint64_t headroom_pauses;
+    uint64_t budget_limit;
+    uint64_t budget_in_use;
+    uint64_t budget_peak;           // since the last xmitm_proxy_reset_peaks
+    uint64_t budget_overdraft_peak; // since the last reset
+    uint64_t budget_waiting;
+    uint64_t budget_waits;
+    uint64_t decrypts_active;
+    uint64_t decrypted;
+    uint64_t passed_through; // port 443 connections read and then passed through
+    uint64_t decrypt_failures;
+    uint64_t pinned_hosts;
+    uint64_t engine_heap;      // bytes the engine allocated and holds
+    uint64_t engine_heap_peak; // since the last reset
+    uint64_t engine_pauses;
+    uint64_t certificates; // leaf certificates signed
+    uint8_t has_memory;
+    uint8_t has_available;
+    uint8_t decrypting; // the decrypt list has entries and the CA made an engine
+    uint8_t capturing;  // a capture session is open
+    uint8_t failed;     // the proxy's thread failed: stop the proxy
+} XmitmSnapshot;
 
 typedef struct {
-    uint8_t kind;      // XMITM_EVENT_*
-    uint64_t sequence; // the request's position on the connection, from 0
-    int32_t status;    // for response events
-    const uint8_t *data;
-    size_t len;
-} XmitmEvent;
+    uint64_t flow;
+    uint64_t up;   // bytes from the app, before decryption
+    uint64_t down; // bytes from the server, before decryption
+    uint64_t age_milliseconds;
+    uint16_t port;
+    uint8_t kind;  // XMITM_KIND_*
+    char host[96]; // what the app connected to: log it at debug level only
+} XmitmConnectionInfo;
 
 // Generates a P-256 CA whose subject is common_name alone (1 to 64 bytes). Writes its
 // private key (PKCS#8 DER) and certificate (DER), and their lengths. Returns 0, -2 if a
@@ -116,53 +115,38 @@ typedef struct {
 int32_t xmitm_ca_generate(const char *common_name, uint8_t *key_out, size_t key_cap, size_t *key_len,
                           uint8_t *cert_out, size_t cert_cap, size_t *cert_len);
 
-// ca_key: the CA's private key (PKCS#8 DER, P-256); ca_common_name: its subject's
-// common name, which leaves name as their issuer. Upstream certificates are verified
-// with the operating system's trust store. Returns NULL on failure.
-XmitmEngine *xmitm_engine_new(const uint8_t *ca_key, size_t len, const char *ca_common_name,
-                              size_t cert_cache_capacity);
-// Connections keep what they need, so the engine may be freed while they are open.
-void xmitm_engine_free(XmitmEngine *engine);
-// Leaf certificates signed so far (cache misses).
-uint64_t xmitm_engine_certs_minted(const XmitmEngine *engine);
+// Starts the proxy. `config` is a JSON object (see the README for its keys). Captures
+// go under `data_directory`/Capture; `data_directory`/rules.json is read on reload.
+// Without a CA (ca_key NULL) every connection is forwarded. Upstream certificates are
+// verified with the operating system's trust store. Returns NULL on failure.
+XmitmProxy *xmitm_proxy_start(const XmitmHost *host, const uint8_t *config, size_t config_length,
+                              const char *data_directory, const uint8_t *ca_key, size_t ca_key_length,
+                              const char *ca_common_name);
+// Reads rules.json again; applies to new connections.
+void xmitm_proxy_reload(XmitmProxy *proxy);
+void xmitm_proxy_snapshot(XmitmProxy *proxy, XmitmSnapshot *out);
+void xmitm_proxy_reset_peaks(XmitmProxy *proxy);
+// Writes up to `capacity` entries, ordered by flow id; returns how many flows are open.
+size_t xmitm_proxy_connections(XmitmProxy *proxy, XmitmConnectionInfo *out, size_t capacity);
+// Closes every flow, ends the capture session and stops the proxy's thread, waiting a
+// few seconds at most. No callback is made once it returns.
+void xmitm_proxy_stop(XmitmProxy *proxy);
+// Stops the proxy if needed and frees it. Report no completion afterwards.
+void xmitm_proxy_free(XmitmProxy *proxy);
 
-XmitmConn *xmitm_conn_new(const XmitmEngine *engine);
-void xmitm_conn_free(XmitmConn *conn);
-// Returns 0, or -1 when the connection failed (see xmitm_conn_error).
-int32_t xmitm_conn_feed(XmitmConn *conn, uint8_t from_side, const uint8_t *data, size_t len);
-// Report a side's end of stream, or a read error on it. Returns 0, or -1 when that
-// failed the connection.
-int32_t xmitm_conn_eof(XmitmConn *conn, uint8_t from_side);
-uint8_t xmitm_conn_state(XmitmConn *conn);
-
-// From DECIDE on. Returns 0, or -1 before the ClientHello is in.
-int32_t xmitm_conn_hello(XmitmConn *conn, XmitmHello *out);
-// Writes the server name NUL-terminated (truncated to cap - 1) and returns its full
-// length; 0 if there is none.
-size_t xmitm_conn_server_name(XmitmConn *conn, char *buf, size_t cap);
-// Starts the upstream handshake (connect the upstream first: its ClientHello is pending
-// on return). Refused with -1, the connection left as it was, outside DECIDE or when
-// the ClientHello is not interceptable.
-int32_t xmitm_conn_intercept(XmitmConn *conn, uint8_t capture);
-// Hands the app's bytes back as pending for the upstream. -1 outside DECIDE.
-int32_t xmitm_conn_passthrough(XmitmConn *conn);
-
-size_t xmitm_conn_pending(XmitmConn *conn, uint8_t to_side);
-// Taking everything pending lets the engine encrypt more of what is queued, so loop
-// until it returns 0.
-size_t xmitm_conn_take(XmitmConn *conn, uint8_t to_side, uint8_t *buf, size_t cap);
-// 1 once everything for to_side has been produced and taken: close its write side.
-uint8_t xmitm_conn_should_close(XmitmConn *conn, uint8_t to_side);
-// Returns XMITM_ERROR_* and writes the message NUL-terminated.
-uint8_t xmitm_conn_error(XmitmConn *conn, char *buf, size_t cap);
-void xmitm_conn_stats(XmitmConn *conn, XmitmConnStats *out);
-// Returns 1 and fills out when an event is waiting. out->data stays valid until the
-// next call to this function on conn, or until conn is freed.
-uint8_t xmitm_conn_next_event(XmitmConn *conn, XmitmEvent *out);
-
-// The engine's heap: bytes held now and the high-water mark since the last reset.
-void xmitm_heap_stats(uint64_t *current, uint64_t *peak);
-void xmitm_heap_reset_peak(void);
+// host: the name the app connected to, or NULL when it connected to an address.
+// address: the destination address. app: the app's signing identifier, or NULL.
+void xmitm_flow_new(XmitmProxy *proxy, uint64_t flow, const char *host, const char *address, uint16_t port,
+                    const char *app);
+// status: XMITM_READ_*, or negative. With `release`, the proxy keeps the bytes without
+// copying them and calls release(owner) exactly once when done with them: from any
+// thread, possibly after xmitm_proxy_stop, and also when it does not use them (a closed
+// flow, a NULL proxy). Without it, the bytes are copied during the call.
+void xmitm_flow_read_done(XmitmProxy *proxy, uint64_t flow, const uint8_t *bytes, size_t length, int32_t status,
+                          void *owner, void (*release)(void *owner));
+// status: 0, or negative.
+void xmitm_flow_write_done(XmitmProxy *proxy, uint64_t flow, int32_t status);
+void xmitm_buffer_release(void *buffer);
 
 #ifdef __cplusplus
 }

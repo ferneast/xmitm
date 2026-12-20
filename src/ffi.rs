@@ -1,41 +1,19 @@
 //! The C interface (include/xmitm.h).
 //!
-//! Every function catches panics: a panic inside a connection fails that connection
-//! (error XMITM_ERROR_INTERNAL), and the host process carries on.
+//! Every exported function catches panics, so none unwinds into the host.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::{Mutex, Once, Weak};
 
-use crate::conn::{Conn, ErrorKind, Side, State};
-use crate::engine::{self, Engine, ALPN_H2, ALPN_HTTP11};
-use crate::heap;
-use crate::http1::Capture;
+use crate::engine;
+use crate::proxy::flow::{Chunk, HostBuffer, ReadResult};
+use crate::proxy::host::{Close, Host, Level, WriteBuffer};
+use crate::proxy::{Authority, Destination, Options, Proxy, Shared};
 
 fn guard<T>(fallback: T, body: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or(fallback)
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("panic: {s}")
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("panic: {s}")
-    } else {
-        "panic".to_string()
-    }
-}
-
-/// Runs `body` on the connection; a panic fails the connection.
-unsafe fn with_conn<T>(conn: *mut Conn, fallback: T, body: impl FnOnce(&mut Conn) -> T) -> T {
-    let Some(conn) = conn.as_mut() else { return fallback };
-    match catch_unwind(AssertUnwindSafe(|| body(conn))) {
-        Ok(v) => v,
-        Err(payload) => {
-            let message = panic_message(payload.as_ref());
-            let _ = catch_unwind(AssertUnwindSafe(|| conn.fail_internal(message)));
-            fallback
-        }
-    }
 }
 
 unsafe fn slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
@@ -46,14 +24,26 @@ unsafe fn slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-/// Copies `text` into `buf` NUL-terminated, truncating; returns the full length.
-unsafe fn copy_string(text: &str, buf: *mut c_char, cap: usize) -> usize {
-    if !buf.is_null() && cap > 0 {
-        let n = text.len().min(cap - 1);
-        std::ptr::copy_nonoverlapping(text.as_ptr(), buf as *mut u8, n);
-        *buf.add(n) = 0;
+unsafe fn string(text: *const c_char) -> Option<String> {
+    if text.is_null() {
+        return None;
     }
-    text.len()
+    CStr::from_ptr(text).to_str().ok().map(str::to_string)
+}
+
+/// Copies `text` into `buf` NUL-terminated, truncating at a character boundary.
+fn copy_string(text: &str, buf: &mut [c_char]) {
+    if buf.is_empty() {
+        return;
+    }
+    let mut n = text.len().min(buf.len() - 1);
+    while !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    for (slot, byte) in buf.iter_mut().zip(text.as_bytes()[..n].iter()) {
+        *slot = *byte as c_char;
+    }
+    buf[n] = 0;
 }
 
 // MARK: - Certificate authority
@@ -72,11 +62,11 @@ pub unsafe extern "C" fn xmitm_ca_generate(
     cert_len: *mut usize,
 ) -> i32 {
     guard(-1, || {
-        if common_name.is_null() || key_out.is_null() || cert_out.is_null() || key_len.is_null() || cert_len.is_null() {
+        if key_out.is_null() || cert_out.is_null() || key_len.is_null() || cert_len.is_null() {
             return -1;
         }
-        let Ok(name) = CStr::from_ptr(common_name).to_str() else { return -1 };
-        let Ok(ca) = engine::generate_ca(name) else { return -1 };
+        let Some(name) = string(common_name) else { return -1 };
+        let Ok(ca) = engine::generate_ca(&name) else { return -1 };
         *key_len = ca.key_pkcs8.len();
         *cert_len = ca.cert_der.len();
         if ca.key_pkcs8.len() > key_cap || ca.cert_der.len() > cert_cap {
@@ -88,297 +78,354 @@ pub unsafe extern "C" fn xmitm_ca_generate(
     })
 }
 
-// MARK: - Engine
+// MARK: - Host
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XmitmHost {
+    pub context: *mut c_void,
+    pub read: Option<unsafe extern "C" fn(context: *mut c_void, flow: u64)>,
+    pub write:
+        Option<unsafe extern "C" fn(context: *mut c_void, flow: u64, bytes: *const u8, length: usize, buffer: *mut c_void)>,
+    pub close: Option<unsafe extern "C" fn(context: *mut c_void, flow: u64, how: u8)>,
+    pub log: Option<unsafe extern "C" fn(context: *mut c_void, level: u8, message: *const c_char, length: usize)>,
+}
+
+/// The host's callbacks. The header requires that they may be called from any thread,
+/// which is what makes sharing the context pointer sound.
+struct CHost(XmitmHost);
+
+unsafe impl Send for CHost {}
+unsafe impl Sync for CHost {}
+
+impl Host for CHost {
+    fn read(&self, flow: u64) {
+        if let Some(read) = self.0.read {
+            unsafe { read(self.0.context, flow) };
+        }
+    }
+
+    fn write(&self, flow: u64, buffer: WriteBuffer) {
+        let Some(write) = self.0.write else { return };
+        let boxed = Box::new(buffer);
+        let bytes = boxed.bytes().as_ptr();
+        let length = boxed.bytes().len();
+        let raw = Box::into_raw(boxed) as *mut c_void;
+        unsafe { write(self.0.context, flow, bytes, length, raw) };
+    }
+
+    fn close(&self, flow: u64, how: Close) {
+        if let Some(close) = self.0.close {
+            unsafe { close(self.0.context, flow, how as u8) };
+        }
+    }
+
+    fn log(&self, level: Level, message: &str) {
+        if let Some(log) = self.0.log {
+            unsafe { log(self.0.context, level as u8, message.as_ptr() as *const c_char, message.len()) };
+        }
+    }
+}
+
+/// Where a panic is reported: the proxy started last.
+static PANIC_LOG: Mutex<Option<Weak<Shared>>> = Mutex::new(None);
+static PANIC_HOOK: Once = Once::new();
+
+fn install_panic_hook(proxy: &Proxy) {
+    *PANIC_LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.shared_weak());
+    PANIC_HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let shared = PANIC_LOG.try_lock().ok().and_then(|s| s.as_ref().and_then(Weak::upgrade));
+            if let Some(shared) = shared {
+                shared.log(Level::Error, &format!("panic: {info}"));
+            }
+        }));
+    });
+}
+
+// MARK: - Proxy
 
 /// # Safety
-/// `ca_key` points to `len` readable bytes and `ca_common_name` is NUL-terminated.
+/// `host` points to a filled-in XmitmHost; `config` points to `config_length` readable
+/// bytes; `data_directory` and `ca_common_name` are NUL-terminated or NULL; `ca_key`
+/// points to `ca_key_length` readable bytes or is NULL.
 #[no_mangle]
-pub unsafe extern "C" fn xmitm_engine_new(
+pub unsafe extern "C" fn xmitm_proxy_start(
+    host: *const XmitmHost,
+    config: *const u8,
+    config_length: usize,
+    data_directory: *const c_char,
     ca_key: *const u8,
-    len: usize,
+    ca_key_length: usize,
     ca_common_name: *const c_char,
-    cache_capacity: usize,
-) -> *mut Engine {
+) -> *mut Proxy {
     guard(std::ptr::null_mut(), || {
-        if ca_key.is_null() || ca_common_name.is_null() {
-            return std::ptr::null_mut();
-        }
-        let Ok(name) = CStr::from_ptr(ca_common_name).to_str() else { return std::ptr::null_mut() };
-        match Engine::new(slice(ca_key, len), name, cache_capacity) {
-            Ok(e) => Box::into_raw(Box::new(e)),
+        let Some(host) = host.as_ref() else { return std::ptr::null_mut() };
+        let Some(directory) = string(data_directory) else { return std::ptr::null_mut() };
+        let authority = match (slice(ca_key, ca_key_length), string(ca_common_name)) {
+            (key, Some(common_name)) if !key.is_empty() => Some(Authority { key: key.to_vec(), common_name }),
+            _ => None,
+        };
+        let started = Proxy::start(
+            Box::new(CHost(*host)),
+            slice(config, config_length),
+            PathBuf::from(directory),
+            authority,
+            Options::default(),
+        );
+        match started {
+            Ok(proxy) => {
+                install_panic_hook(&proxy);
+                Box::into_raw(Box::new(proxy))
+            }
             Err(_) => std::ptr::null_mut(),
         }
     })
 }
 
 /// # Safety
-/// `engine` comes from `xmitm_engine_new` and is not used afterwards.
+/// `proxy` came from xmitm_proxy_start and was not freed.
 #[no_mangle]
-pub unsafe extern "C" fn xmitm_engine_free(engine: *mut Engine) {
+pub unsafe extern "C" fn xmitm_proxy_reload(proxy: *mut Proxy) {
     guard((), || {
-        if !engine.is_null() {
-            drop(Box::from_raw(engine));
+        if let Some(proxy) = proxy.as_ref() {
+            proxy.reload();
         }
     })
 }
 
-/// # Safety
-/// `engine` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_engine_certs_minted(engine: *const Engine) -> u64 {
-    guard(0, || engine.as_ref().map_or(0, |e| e.certs_minted()))
+#[repr(C)]
+#[derive(Default)]
+pub struct XmitmSnapshot {
+    pub footprint: u64,
+    pub kernel_peak: u64,
+    pub internal_bytes: u64,
+    pub network: u64,
+    pub available: u64,
+    pub limit: u64,
+    pub flows_active: u64,
+    pub flows_total: u64,
+    pub upstream_failures: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub largest_app_read: u64,
+    pub headroom_pauses: u64,
+    pub budget_limit: u64,
+    pub budget_in_use: u64,
+    pub budget_peak: u64,
+    pub budget_overdraft_peak: u64,
+    pub budget_waiting: u64,
+    pub budget_waits: u64,
+    pub decrypts_active: u64,
+    pub decrypted: u64,
+    pub passed_through: u64,
+    pub decrypt_failures: u64,
+    pub pinned_hosts: u64,
+    pub engine_heap: u64,
+    pub engine_heap_peak: u64,
+    pub engine_pauses: u64,
+    pub certificates: u64,
+    pub has_memory: u8,
+    pub has_available: u8,
+    pub decrypting: u8,
+    pub capturing: u8,
+    pub failed: u8,
 }
 
-// MARK: - Connection
-
 /// # Safety
-/// `engine` is valid.
+/// `proxy` came from xmitm_proxy_start and was not freed; `out` is writable.
 #[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_new(engine: *const Engine) -> *mut Conn {
-    guard(std::ptr::null_mut(), || match engine.as_ref() {
-        Some(e) => Box::into_raw(Box::new(Conn::new(e))),
-        None => std::ptr::null_mut(),
+pub unsafe extern "C" fn xmitm_proxy_snapshot(proxy: *mut Proxy, out: *mut XmitmSnapshot) {
+    guard((), || {
+        let (Some(proxy), Some(out)) = (proxy.as_ref(), out.as_mut()) else { return };
+        let s = proxy.snapshot();
+        let m = s.memory.unwrap_or_default();
+        *out = XmitmSnapshot {
+            footprint: m.footprint,
+            kernel_peak: m.kernel_peak,
+            internal_bytes: m.internal,
+            network: m.network,
+            available: s.available.unwrap_or(0) as u64,
+            limit: s.limit as u64,
+            flows_active: s.stats.active_flows,
+            flows_total: s.stats.total_flows,
+            upstream_failures: s.stats.upstream_failures,
+            bytes_up: s.stats.bytes_up,
+            bytes_down: s.stats.bytes_down,
+            largest_app_read: s.stats.largest_app_read,
+            headroom_pauses: s.stats.headroom_pauses,
+            budget_limit: s.budget.limit as u64,
+            budget_in_use: s.budget.in_use as u64,
+            budget_peak: s.budget.peak as u64,
+            budget_overdraft_peak: s.budget.overdraft_peak as u64,
+            budget_waiting: s.budget.waiting as u64,
+            budget_waits: s.budget.waits,
+            decrypts_active: s.stats.active_decrypts,
+            decrypted: s.stats.decrypted,
+            passed_through: s.stats.passed_through,
+            decrypt_failures: s.stats.decrypt_failures,
+            pinned_hosts: s.stats.pinned_hosts,
+            engine_heap: s.heap.0 as u64,
+            engine_heap_peak: s.heap.1 as u64,
+            engine_pauses: s.stats.engine_pauses,
+            certificates: s.certificates,
+            has_memory: u8::from(s.memory.is_some()),
+            has_available: u8::from(s.available.is_some()),
+            decrypting: u8::from(s.decrypting),
+            capturing: u8::from(s.capturing),
+            failed: u8::from(s.failed),
+        };
     })
 }
 
 /// # Safety
-/// `conn` comes from `xmitm_conn_new` and is not used afterwards.
+/// `proxy` came from xmitm_proxy_start and was not freed.
 #[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_free(conn: *mut Conn) {
+pub unsafe extern "C" fn xmitm_proxy_reset_peaks(proxy: *mut Proxy) {
     guard((), || {
-        if !conn.is_null() {
-            drop(Box::from_raw(conn));
+        if let Some(proxy) = proxy.as_ref() {
+            proxy.reset_peaks();
         }
     })
 }
 
-/// # Safety
-/// `conn` is valid and `data` points to `len` readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_feed(conn: *mut Conn, from: u8, data: *const u8, len: usize) -> i32 {
-    let Some(side) = Side::from_raw(from) else { return -1 };
-    let data = slice(data, len);
-    with_conn(conn, -1, |c| if c.feed(side, data).is_ok() { 0 } else { -1 })
-}
-
-/// # Safety
-/// `conn` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_eof(conn: *mut Conn, from: u8) -> i32 {
-    let Some(side) = Side::from_raw(from) else { return -1 };
-    with_conn(conn, -1, |c| {
-        c.eof(side);
-        if c.state() == State::Failed { -1 } else { 0 }
-    })
-}
-
-/// # Safety
-/// `conn` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_state(conn: *mut Conn) -> u8 {
-    with_conn(conn, State::Failed as u8, |c| c.state() as u8)
-}
-
 #[repr(C)]
-pub struct XmitmHello {
-    pub has_server_name: u8,
-    pub offers_alpn: u8,
-    pub offers_http11: u8,
-    pub offers_h2: u8,
-    pub offers_post_quantum: u8,
-    pub interceptable: u8,
-}
-
-/// # Safety
-/// `conn` and `out` are valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_hello(conn: *mut Conn, out: *mut XmitmHello) -> i32 {
-    if out.is_null() {
-        return -1;
-    }
-    with_conn(conn, -1, |c| {
-        let Some(h) = c.hello() else { return -1 };
-        *out = XmitmHello {
-            has_server_name: h.server_name.is_some() as u8,
-            offers_alpn: h.offers_alpn() as u8,
-            offers_http11: h.offers(ALPN_HTTP11) as u8,
-            offers_h2: h.offers(ALPN_H2) as u8,
-            offers_post_quantum: h.offers_post_quantum as u8,
-            interceptable: h.interceptable() as u8,
-        };
-        0
-    })
-}
-
-/// # Safety
-/// `conn` is valid and `buf` has `cap` writable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_server_name(conn: *mut Conn, buf: *mut c_char, cap: usize) -> usize {
-    with_conn(conn, 0, |c| match c.hello().and_then(|h| h.server_name.as_deref()) {
-        Some(name) => copy_string(name, buf, cap),
-        None => 0,
-    })
-}
-
-/// # Safety
-/// `conn` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_intercept(conn: *mut Conn, capture: u8) -> i32 {
-    with_conn(conn, -1, |c| if c.intercept(Capture::from_raw(capture)).is_ok() { 0 } else { -1 })
-}
-
-/// # Safety
-/// `conn` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_passthrough(conn: *mut Conn) -> i32 {
-    with_conn(conn, -1, |c| if c.passthrough().is_ok() { 0 } else { -1 })
-}
-
-/// # Safety
-/// `conn` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_pending(conn: *mut Conn, to: u8) -> usize {
-    let Some(side) = Side::from_raw(to) else { return 0 };
-    with_conn(conn, 0, |c| c.pending(side))
-}
-
-/// # Safety
-/// `conn` is valid and `buf` has `cap` writable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_take(conn: *mut Conn, to: u8, buf: *mut u8, cap: usize) -> usize {
-    let Some(side) = Side::from_raw(to) else { return 0 };
-    if buf.is_null() || cap == 0 {
-        return 0;
-    }
-    let out = std::slice::from_raw_parts_mut(buf, cap);
-    with_conn(conn, 0, |c| c.take(side, out))
-}
-
-/// # Safety
-/// `conn` is valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_should_close(conn: *mut Conn, to: u8) -> u8 {
-    let Some(side) = Side::from_raw(to) else { return 1 };
-    with_conn(conn, 1, |c| c.should_close(side) as u8)
-}
-
-/// # Safety
-/// `conn` is valid and `buf` has `cap` writable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_error(conn: *mut Conn, buf: *mut c_char, cap: usize) -> u8 {
-    with_conn(conn, ErrorKind::Internal as u8, |c| {
-        let (kind, message) = c.error();
-        copy_string(message.unwrap_or(""), buf, cap);
-        kind as u8
-    })
-}
-
-#[repr(C)]
-pub struct XmitmConnStats {
-    pub requests: u64,
-    pub responses: u64,
-    pub plaintext_up: u64,
-    pub plaintext_down: u64,
-    pub last_status: i32,
-    pub app_group: u16,
-    pub upstream_group: u16,
-    pub app_version: u16,
-    pub upstream_version: u16,
-    pub app_alpn: u8,
-    pub upstream_alpn: u8,
-    pub state: u8,
-    pub pinning: u8,
-    pub http_unparsed: u8,
-    pub upgraded: u8,
-}
-
-/// # Safety
-/// `conn` and `out` are valid.
-#[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_stats(conn: *mut Conn, out: *mut XmitmConnStats) {
-    if out.is_null() {
-        return;
-    }
-    with_conn(conn, (), |c| {
-        let http = c.http();
-        *out = XmitmConnStats {
-            requests: http.requests,
-            responses: http.responses,
-            plaintext_up: c.plaintext_up,
-            plaintext_down: c.plaintext_down,
-            last_status: http.last_status,
-            app_group: c.app_negotiated.group,
-            upstream_group: c.upstream_negotiated.group,
-            app_version: c.app_negotiated.version,
-            upstream_version: c.upstream_negotiated.version,
-            app_alpn: c.app_negotiated.alpn,
-            upstream_alpn: c.upstream_negotiated.alpn,
-            state: c.state() as u8,
-            pinning: c.pinning as u8,
-            http_unparsed: http.is_unparsed() as u8,
-            upgraded: http.upgraded as u8,
-        };
-    })
-}
-
-#[repr(C)]
-pub struct XmitmEvent {
+pub struct XmitmConnectionInfo {
+    pub flow: u64,
+    pub up: u64,
+    pub down: u64,
+    pub age_milliseconds: u64,
+    pub port: u16,
     pub kind: u8,
-    pub sequence: u64,
-    pub status: i32,
-    pub data: *const u8,
-    pub len: usize,
+    pub host: [c_char; 96],
 }
 
 /// # Safety
-/// `conn` and `out` are valid. `out.data` stays valid until the next call on `conn`
-/// that takes an event, or until `conn` is freed.
+/// `proxy` came from xmitm_proxy_start and was not freed; `out` has room for `capacity`
+/// entries, or is NULL.
 #[no_mangle]
-pub unsafe extern "C" fn xmitm_conn_next_event(conn: *mut Conn, out: *mut XmitmEvent) -> u8 {
-    if out.is_null() {
-        return 0;
-    }
-    with_conn(conn, 0, |c| match c.next_event() {
-        Some(e) => {
-            *out = XmitmEvent {
-                kind: e.kind as u8,
-                sequence: e.sequence,
-                status: e.status,
-                data: e.data.as_ptr(),
-                len: e.data.len(),
-            };
-            1
+pub unsafe extern "C" fn xmitm_proxy_connections(
+    proxy: *mut Proxy,
+    out: *mut XmitmConnectionInfo,
+    capacity: usize,
+) -> usize {
+    guard(0, || {
+        let Some(proxy) = proxy.as_ref() else { return 0 };
+        let list = proxy.connections();
+        if !out.is_null() {
+            for (i, c) in list.iter().take(capacity).enumerate() {
+                let mut info = XmitmConnectionInfo {
+                    flow: c.flow,
+                    up: c.up,
+                    down: c.down,
+                    age_milliseconds: c.age.as_millis() as u64,
+                    port: c.port,
+                    kind: c.kind as u8,
+                    host: [0; 96],
+                };
+                copy_string(&c.host, &mut info.host);
+                out.add(i).write(info);
+            }
         }
-        None => 0,
+        list.len()
     })
 }
 
-// MARK: - Process
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_proxy_stop(proxy: *mut Proxy) {
+    guard((), || {
+        if let Some(proxy) = proxy.as_ref() {
+            proxy.stop();
+        }
+    })
+}
 
 /// # Safety
-/// Null pointers are skipped; others are writable.
+/// `proxy` came from xmitm_proxy_start and is not used again.
 #[no_mangle]
-pub unsafe extern "C" fn xmitm_heap_stats(current: *mut u64, peak: *mut u64) {
-    let (now, top) = heap::stats();
-    if !current.is_null() {
-        *current = now as u64;
-    }
-    if !peak.is_null() {
-        *peak = top as u64;
-    }
+pub unsafe extern "C" fn xmitm_proxy_free(proxy: *mut Proxy) {
+    guard((), || {
+        if !proxy.is_null() {
+            drop(Box::from_raw(proxy));
+        }
+    })
 }
 
+// MARK: - Flows
+
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed; `host`, `address` and `app`
+/// are NUL-terminated or NULL.
 #[no_mangle]
-pub extern "C" fn xmitm_heap_reset_peak() {
-    heap::reset_peak();
+pub unsafe extern "C" fn xmitm_flow_new(
+    proxy: *mut Proxy,
+    flow: u64,
+    host: *const c_char,
+    address: *const c_char,
+    port: u16,
+    app: *const c_char,
+) {
+    guard((), || {
+        let Some(proxy) = proxy.as_ref() else { return };
+        proxy.new_flow(Destination {
+            id: flow,
+            host: string(host).filter(|h| !h.is_empty()),
+            address: string(address).unwrap_or_default(),
+            port,
+            app: string(app).unwrap_or_default(),
+        });
+    })
 }
 
-#[cfg(test)]
-pub(crate) fn guard_for_tests<T>(fallback: T, body: impl FnOnce() -> T) -> T {
-    guard(fallback, body)
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed, or is NULL; `bytes` points to
+/// `length` readable bytes when `status` is 0, valid until `release(owner)` when
+/// `release` is given and during the call otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_flow_read_done(
+    proxy: *mut Proxy,
+    flow: u64,
+    bytes: *const u8,
+    length: usize,
+    status: i32,
+    owner: *mut c_void,
+    release: Option<unsafe extern "C" fn(owner: *mut c_void)>,
+) {
+    // Taken over first, so it is released however the call ends.
+    let lent = release.map(|release| HostBuffer { bytes, length, owner, release, counted: None });
+    guard((), move || {
+        let Some(proxy) = proxy.as_ref() else { return };
+        let result = match (status, lent) {
+            (0, _) if length == 0 => ReadResult::End,
+            (0, Some(buffer)) => ReadResult::Data(Chunk::Host(buffer)),
+            (0, None) => ReadResult::Data(Chunk::Owned(slice(bytes, length).to_vec())),
+            (1, _) => ReadResult::End,
+            (code, _) => ReadResult::Error(code),
+        };
+        proxy.read_done(flow, result);
+    })
 }
 
-#[cfg(test)]
-pub(crate) unsafe fn with_conn_for_tests<T>(conn: *mut Conn, fallback: T, body: impl FnOnce(&mut Conn) -> T) -> T {
-    with_conn(conn, fallback, body)
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_flow_write_done(proxy: *mut Proxy, flow: u64, status: i32) {
+    guard((), || {
+        if let Some(proxy) = proxy.as_ref() {
+            proxy.write_done(flow, status);
+        }
+    })
+}
+
+/// # Safety
+/// `buffer` came from a write callback and is released once.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_buffer_release(buffer: *mut c_void) {
+    guard((), || {
+        if !buffer.is_null() {
+            drop(Box::from_raw(buffer as *mut WriteBuffer));
+        }
+    })
 }

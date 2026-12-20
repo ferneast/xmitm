@@ -89,9 +89,9 @@ pub enum Pinning {
     Alert = 1,
     /// It closed after receiving the certificate, before finishing its handshake.
     ClosedInHandshake = 2,
-    /// It finished the handshake, then closed without sending a byte. This is how a
-    /// URLSession delegate that rejects the certificate looks, but also how an unused
-    /// preconnection looks, so it is weaker evidence than the other two.
+    /// It finished the handshake, then closed without sending a byte. A connection
+    /// opened ahead of need and dropped unused ends the same way, so this alone is not
+    /// evidence of pinning; it is reported for logging.
     ClosedWithoutData = 3,
 }
 
@@ -248,6 +248,11 @@ impl Conn {
     pub fn next_event(&mut self) -> Option<&Event> {
         self.current_event = self.http.events.pop_front();
         self.current_event.as_ref()
+    }
+
+    /// The next framer event, owned.
+    pub fn pop_event(&mut self) -> Option<Event> {
+        self.http.events.pop_front()
     }
 
     // MARK: Input
@@ -645,6 +650,19 @@ impl Conn {
         n
     }
 
+    /// Takes what is pending for `to` without copying it. Like `take`, it then encrypts
+    /// what the engine still holds, so calling it until it returns nothing takes all.
+    pub fn take_all(&mut self, to: Side) -> Vec<u8> {
+        let taken = match to {
+            Side::App => std::mem::take(&mut self.to_app),
+            Side::Upstream => std::mem::take(&mut self.to_upstream),
+        };
+        if !taken.is_empty() && matches!(self.state, State::Handshake | State::Established) {
+            self.flush();
+        }
+        taken
+    }
+
     /// Everything for `to` has been produced and taken: close its write side.
     pub fn should_close(&self, to: Side) -> bool {
         match self.state {
@@ -676,14 +694,6 @@ impl Conn {
         self.accepted = None;
         self.acceptor = None;
         kind
-    }
-
-    /// After a panic: no more TLS work, since the sessions may be half-updated.
-    pub(crate) fn fail_internal(&mut self, message: String) {
-        self.error = Some(Failure::new(ErrorKind::Internal, message));
-        self.state = State::Failed;
-        self.accepted = None;
-        self.acceptor = None;
     }
 }
 

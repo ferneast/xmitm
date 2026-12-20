@@ -1,21 +1,50 @@
 # xmitm
 
-A sans-IO TLS interception engine for HTTPS debugging proxies, written in Rust on
+A TLS-intercepting proxy for HTTPS debugging, written in Rust on
 [rustls](https://github.com/rustls/rustls) with the aws-lc-rs provider, and built as a
 static library with a C interface for iOS.
 
-The host owns every socket. It feeds the bytes it read from the client ("app") and from
-the server ("upstream") into a connection object and writes out whatever is pending for
-each side. The engine never spawns a thread or touches the network, so it fits hosts with
-tight memory and threading constraints, such as a network extension.
+It is made for a host that owns only the app's side of each connection, such as the
+flows of an App Proxy network extension, and runs inside that process's memory limit.
 
-## What it does
+## The proxy
 
-- **Reads the whole ClientHello before answering.** The host learns the server name,
-  the offered ALPN protocols and whether post-quantum key exchange was offered, then
-  decides per connection to intercept or to pass it through. A passed-through connection
-  gets its original bytes back, unchanged. Bytes that are not a ClientHello pass through
-  on their own.
+The host hands over each new flow by id and performs three operations on it when the
+proxy asks: read once, write a buffer, close. Everything else happens in the library:
+
+- **Forward or decrypt.** Connections to port 443 of a host on the decrypt list are
+  decrypted; the rest are forwarded byte for byte. A client that rejects the proxy's
+  certificate (an alert, or a close during the handshake) marks the host as pinned, and
+  the host's later connections in the session are passed through.
+- **Upstream sockets with a large send buffer.** The proxy resolves names with
+  `DNSServiceGetAddrInfo`, connects with Happy Eyeballs, and gives every upstream socket
+  a 1 MiB kernel send buffer. Data still waiting in the host's buffers counts against
+  the process's memory limit; data in a kernel send buffer does not, so taking a burst
+  off the flow quickly keeps the process small.
+- **A byte budget.** The proxy reads a flow only within a process-wide budget of bytes
+  in memory, counted where the bytes really are: read and not yet written, or TLS
+  output the host has not released yet. Capture copies wait in a queue of their own,
+  bounded in bytes. Further limits pause reads while
+  the engine's own heap, or the headroom below the process's memory limit, crosses a
+  threshold; new connections are only forwarded when headroom is low. The thresholds
+  are derived from the limit the system reports for the process.
+- **Zero-copy in both directions.** A read buffer can be lent to the proxy and is
+  released through a callback when the proxy is done with it; a written buffer stays
+  the proxy's until the host releases it.
+- **Its own threads.** Connections run on a two-thread tokio runtime at the
+  user-interactive QoS, the class the system delivers flow completions at: at the
+  default QoS the threads lost the CPU to the app sending data, and that data waited in
+  memory.
+- **Capture files.** Decrypted HTTP/1.1 requests and responses are written to a session
+  directory: an index of JSON lines plus each message's head and body. A slow disk
+  truncates a body instead of holding a connection back.
+
+## TLS
+
+- **Reads the whole ClientHello before answering.** The server name, the offered ALPN
+  protocols and whether post-quantum key exchange was offered decide whether the
+  connection is intercepted. A passed-through connection gets its original bytes back,
+  unchanged. Bytes that are not a ClientHello pass through on their own.
 - **Handshakes with the server first.** The client is answered only after the upstream
   handshake has finished, with the protocol the server chose. A server whose certificate
   fails verification never causes a forged certificate to be presented: the client's
@@ -31,16 +60,11 @@ tight memory and threading constraints, such as a network extension.
 - **Signs leaf certificates on demand** from a P-256 CA the host supplies. Every leaf
   shares one key and names a single host; leaves are short-lived, carry random serial
   numbers and are cached (LRU).
-- **Detects certificate pinning.** A client that rejects the certificate with an alert,
-  or closes during or right after the handshake without sending anything, is reported,
-  so the host can pass that server through instead.
 - **Frames HTTP/1.1 for capture.** Request and response heads and bodies (transfer
-  coding removed, content coding kept) come out as events. The bytes relayed between
-  client and server are never altered. Framing stops after a protocol switch.
-- **Contains panics.** Every exported function catches unwinding: a panic fails one
-  connection and the host process carries on.
-- **Reports its heap.** A counting allocator tracks the bytes the engine holds and their
-  high-water mark.
+  coding removed, content coding kept) are captured. The bytes relayed between client
+  and server are never altered. Framing stops after a protocol switch.
+- **Contains panics.** Every exported function catches unwinding, and a panic in one
+  connection closes that flow only.
 
 HTTP/2 is not relayed yet: an h2-capable client is offered HTTP/1.1, and a client that
 offers only h2 is passed through.
@@ -61,11 +85,14 @@ library targets iOS 17 and later.
 cargo test
 ```
 
-The tests run both handshakes in memory, with rustls playing the client and the server.
+The TLS tests run both handshakes in memory, with rustls playing the client and the
+server. The proxy tests drive whole connections through a test host: the app's side is
+a client in the test, the upstream a local plain or TLS server.
 
 ## C interface
 
-[`include/xmitm.h`](include/xmitm.h) documents the API and the life of a connection.
+[`include/xmitm.h`](include/xmitm.h) documents the API, the configuration and the life
+of a flow.
 
 ## License
 

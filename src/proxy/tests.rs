@@ -1,0 +1,683 @@
+//! The proxy end to end: a fake host whose flows are socket pairs, real TCP servers
+//! upstream, and rustls clients playing the apps.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::client::WebPkiServerVerifier;
+use rustls::{NamedGroup, ServerConfig, ServerConnection, StreamOwned};
+use serde_json::Value;
+
+use super::flow::{Chunk, HostBuffer, ReadResult};
+use super::host::{Close, Host, Level, WriteBuffer};
+use super::{Authority, Destination, Options, Proxy, Shared};
+use crate::ca::LeafMinter;
+use crate::engine::{generate_ca, provider};
+use crate::tests::{app_client, new_ca, roots, AppOptions, Ca, CN, HOST};
+
+const ORIGIN_CN: &str = "xmitm origin CA";
+
+// MARK: - Fake host
+
+#[derive(Default)]
+struct Inner {
+    shared: OnceLock<Weak<Shared>>,
+    pipes: Mutex<HashMap<u64, UnixStream>>,
+    closes: Mutex<Vec<(u64, Close)>>,
+    calls: AtomicUsize,
+    /// Read buffers lent to the proxy, and how many it handed back.
+    lent: AtomicUsize,
+    released: AtomicUsize,
+}
+
+/// A lent read buffer: the bytes, and the host that counts its release.
+type Lent = (Vec<u8>, Arc<Inner>);
+
+unsafe extern "C" fn release_lent(owner: *mut std::ffi::c_void) {
+    let lent = Box::from_raw(owner as *mut Lent);
+    lent.1.released.fetch_add(1, Ordering::SeqCst);
+}
+
+impl Inner {
+    fn shared(&self) -> Option<Arc<Shared>> {
+        self.shared.get().and_then(Weak::upgrade)
+    }
+
+    fn pipe(&self, flow: u64) -> Option<UnixStream> {
+        self.pipes.lock().unwrap().get(&flow).and_then(|p| p.try_clone().ok())
+    }
+}
+
+/// Each flow is the proxy's end of a socket pair; reads and writes run on threads of
+/// their own, as an App Proxy's completion handlers would, and read data is lent to the
+/// proxy without a copy, as the App Proxy host lends it.
+#[derive(Clone, Default)]
+struct FakeHost(Arc<Inner>);
+
+impl Host for FakeHost {
+    fn read(&self, flow: u64) {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        let inner = self.0.clone();
+        thread::spawn(move || {
+            let result = match inner.pipe(flow) {
+                None => ReadResult::Error(-1),
+                Some(mut pipe) => {
+                    let mut buffer = vec![0u8; 128 * 1024];
+                    match pipe.read(&mut buffer) {
+                        Ok(0) => ReadResult::End,
+                        Ok(n) => {
+                            buffer.truncate(n);
+                            inner.lent.fetch_add(1, Ordering::SeqCst);
+                            let lent = Box::into_raw(Box::new((buffer, inner.clone())));
+                            ReadResult::Data(Chunk::Host(HostBuffer {
+                                bytes: unsafe { (*lent).0.as_ptr() },
+                                length: n,
+                                owner: lent as *mut std::ffi::c_void,
+                                release: release_lent,
+                                counted: None,
+                            }))
+                        }
+                        Err(_) => ReadResult::Error(-5),
+                    }
+                }
+            };
+            if let Some(shared) = inner.shared() {
+                shared.read_done(flow, result);
+            }
+        });
+    }
+
+    fn write(&self, flow: u64, buffer: WriteBuffer) {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        let inner = self.0.clone();
+        thread::spawn(move || {
+            let written = inner.pipe(flow).map(|mut pipe| pipe.write_all(buffer.bytes()));
+            drop(buffer);
+            let status = if matches!(written, Some(Ok(()))) { 0 } else { -32 };
+            if let Some(shared) = inner.shared() {
+                shared.write_done(flow, status);
+            }
+        });
+    }
+
+    fn close(&self, flow: u64, how: Close) {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        self.0.closes.lock().unwrap().push((flow, how));
+        match how {
+            Close::Write => {
+                if let Some(pipe) = self.0.pipe(flow) {
+                    let _ = pipe.shutdown(Shutdown::Write);
+                }
+            }
+            Close::Normal | Close::Error => {
+                if let Some(pipe) = self.0.pipes.lock().unwrap().remove(&flow) {
+                    let _ = pipe.shutdown(Shutdown::Both);
+                }
+            }
+        }
+    }
+
+    fn log(&self, level: Level, message: &str) {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        eprintln!("[{level:?}] {message}");
+    }
+}
+
+struct Harness {
+    proxy: Proxy,
+    host: FakeHost,
+    directory: PathBuf,
+    next_flow: AtomicU64,
+}
+
+#[derive(Default)]
+struct Setup {
+    config: Value,
+    authority: Option<Authority>,
+    /// The CA upstream certificates must chain to.
+    upstream_ca: Option<Ca>,
+    decrypt_port: u16,
+}
+
+impl Harness {
+    fn start(name: &str, setup: Setup) -> Harness {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "xmitm-proxy-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let host = FakeHost::default();
+        let verifier = setup.upstream_ca.as_ref().map(|ca| {
+            WebPkiServerVerifier::builder_with_provider(roots(ca), Arc::new(provider())).build().unwrap()
+                as Arc<dyn rustls::client::danger::ServerCertVerifier>
+        });
+        let config = if setup.config.is_null() { serde_json::json!({}) } else { setup.config };
+        let options =
+            Options { verifier, available: Arc::new(|| None), heap: Arc::new(|| 0), decrypt_port: setup.decrypt_port };
+        let proxy = Proxy::start(
+            Box::new(host.clone()),
+            &serde_json::to_vec(&config).unwrap(),
+            directory.clone(),
+            setup.authority,
+            options,
+        )
+        .unwrap();
+        let _ = host.0.shared.set(proxy.shared_weak());
+        Harness { proxy, host, directory, next_flow: AtomicU64::new(1) }
+    }
+
+    /// A new flow to `port`, by address or by name; returns the app's end.
+    fn open(&self, host: Option<&str>, port: u16) -> UnixStream {
+        let id = self.next_flow.fetch_add(1, Ordering::SeqCst);
+        let (app, proxy_end) = UnixStream::pair().unwrap();
+        self.host.0.pipes.lock().unwrap().insert(id, proxy_end);
+        self.proxy.new_flow(Destination {
+            id,
+            host: host.map(str::to_string),
+            address: "127.0.0.1".into(),
+            port,
+            app: "test.app".into(),
+        });
+        app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        app
+    }
+
+    fn closes(&self) -> Vec<(u64, Close)> {
+        self.host.0.closes.lock().unwrap().clone()
+    }
+
+    fn wait_for_closes(&self, count: usize) -> Vec<(u64, Close)> {
+        wait_until(|| self.closes().len() >= count);
+        self.closes()
+    }
+
+    fn stats(&self) -> super::Stats {
+        self.proxy.snapshot().stats
+    }
+
+    /// Stops the proxy, which ends the capture session, and returns its directory.
+    fn capture_directory(&self) -> PathBuf {
+        self.proxy.stop();
+        let root = self.directory.join("Capture");
+        let entry = std::fs::read_dir(&root).unwrap().next().expect("a capture session").unwrap();
+        entry.path()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.proxy.stop();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn authority(ca: &Ca) -> Authority {
+    Authority { key: ca.key.clone(), common_name: CN.into() }
+}
+
+fn origin_ca() -> Ca {
+    let ca = generate_ca(ORIGIN_CN).unwrap();
+    Ca { key: ca.key_pkcs8, cert: ca.cert_der }
+}
+
+fn pattern(size: usize, seed: u8) -> Vec<u8> {
+    (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+}
+
+fn checksum(data: &[u8]) -> u64 {
+    data.iter().fold(0u64, |sum, b| sum.wrapping_mul(131).wrapping_add(u64::from(*b)))
+}
+
+// MARK: - Upstream servers
+
+/// Sends back what it reads, then closes its sending side once the client has.
+fn echo_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = stream;
+                let _ = io::copy(&mut reader, &mut writer);
+                let _ = writer.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
+/// Reads to the end, then answers with the byte count and checksum.
+fn sink_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut all = Vec::new();
+                if stream.read_to_end(&mut all).is_ok() {
+                    let _ = write!(stream, "{} {}", all.len(), checksum(&all));
+                }
+                let _ = stream.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
+/// Accepts connections that never answer.
+fn silent_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    port
+}
+
+fn refused_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// An HTTPS origin for any server name, with certificates from `ca`: it answers a
+/// request with the length and checksum of its body, then closes.
+fn https_origin(ca: &Ca, cn: &str) -> u16 {
+    let mut p = provider();
+    p.kx_groups.retain(|g| g.name() != NamedGroup::secp384r1);
+    let p = Arc::new(p);
+    let minter = Arc::new(LeafMinter::new(&ca.key, cn, 4, &p).unwrap());
+    let mut config = ServerConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(minter);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let config = config.clone();
+            thread::spawn(move || {
+                let _ = serve_https(config, stream);
+            });
+        }
+    });
+    port
+}
+
+fn serve_https(config: Arc<ServerConfig>, stream: TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let conn = ServerConnection::new(config).map_err(io::Error::other)?;
+    let mut tls = StreamOwned::new(conn, stream);
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = tls.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(());
+        }
+        request.extend_from_slice(&buffer[..n]);
+    };
+    let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while request.len() < head_end + length {
+        let n = tls.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..n]);
+    }
+    let body = &request[head_end..];
+    let answer = format!("{} {}", body.len(), checksum(body));
+    write!(tls, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len())?;
+    tls.conn.send_close_notify();
+    tls.flush()?;
+    tls.sock.shutdown(Shutdown::Write)?;
+    // Read to the end, so closing does not reset what the client still sends.
+    let _ = io::copy(&mut tls.sock, &mut io::sink());
+    Ok(())
+}
+
+// MARK: - Apps
+
+struct Exchange {
+    response: String,
+    group: Option<NamedGroup>,
+}
+
+/// One HTTPS request over `app`: a POST of `body`, read to close_notify.
+fn https_request(app: UnixStream, ca: &Ca, body: &[u8]) -> io::Result<Exchange> {
+    let conn = app_client(ca, &AppOptions::default());
+    let mut tls = StreamOwned::new(conn, app);
+    let head = format!("POST /upload HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {}\r\n\r\n", body.len());
+    tls.write_all(head.as_bytes())?;
+    tls.write_all(body)?;
+    tls.flush()?;
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response)?;
+    let group = tls.conn.negotiated_key_exchange_group().map(|g| g.name());
+    tls.conn.send_close_notify();
+    tls.flush()?;
+    tls.sock.shutdown(Shutdown::Write)?;
+    Ok(Exchange { response: String::from_utf8_lossy(&response).into_owned(), group })
+}
+
+fn answer_for(body: &[u8]) -> String {
+    format!("{} {}", body.len(), checksum(body))
+}
+
+fn records(directory: &Path) -> Vec<Value> {
+    std::fs::read_to_string(directory.join("index.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+// MARK: - Tests
+
+#[test]
+fn forwards_both_ways_and_closes_in_order() {
+    let port = echo_server();
+    let harness = Harness::start("forward", Setup::default());
+    let mut app = harness.open(None, port);
+    let sent = pattern(300 * 1024, 1);
+    let writer = {
+        let mut app = app.try_clone().unwrap();
+        let sent = sent.clone();
+        thread::spawn(move || {
+            app.write_all(&sent).unwrap();
+            app.shutdown(Shutdown::Write).unwrap();
+        })
+    };
+    let mut received = Vec::new();
+    app.read_to_end(&mut received).unwrap();
+    writer.join().unwrap();
+    assert_eq!(received.len(), sent.len());
+    assert!(received == sent);
+    let closes = harness.wait_for_closes(2);
+    assert_eq!(closes, vec![(1, Close::Write), (1, Close::Normal)]);
+    let stats = harness.stats();
+    assert_eq!((stats.bytes_up, stats.bytes_down), (sent.len() as u64, sent.len() as u64));
+    assert_eq!((stats.total_flows, stats.active_flows), (1, 0));
+    assert_eq!(harness.proxy.snapshot().budget.in_use, 0, "every buffer was given back");
+    let lent = harness.host.0.lent.load(Ordering::SeqCst);
+    assert!(lent > 1);
+    assert_eq!(harness.host.0.released.load(Ordering::SeqCst), lent, "every lent buffer was released once");
+    assert_eq!(harness.proxy.shared.lent.load(Ordering::SeqCst), 0, "no lent byte is still counted");
+}
+
+#[test]
+fn connects_by_name() {
+    let port = echo_server();
+    let harness = Harness::start("by-name", Setup::default());
+    let mut app = harness.open(Some("localhost"), port);
+    app.write_all(b"hello by name").unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    let mut received = Vec::new();
+    app.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"hello by name");
+}
+
+#[test]
+fn an_unreachable_upstream_is_counted() {
+    let harness = Harness::start("refused", Setup::default());
+    let mut app = harness.open(None, refused_port());
+    assert_eq!(harness.wait_for_closes(1), vec![(1, Close::Error)]);
+    let mut rest = Vec::new();
+    let _ = app.read_to_end(&mut rest);
+    assert!(rest.is_empty());
+    assert_eq!(harness.stats().upstream_failures, 1);
+}
+
+#[test]
+fn decrypts_and_captures_with_post_quantum_on_both_sides() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "decrypt",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "captureNotification": "xmitm.test.capture" }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let body = pattern(64 * 1024, 7);
+    let exchange = https_request(harness.open(None, port), &ca, &body).unwrap();
+    assert!(exchange.response.starts_with("HTTP/1.1 200 OK\r\n"), "{}", exchange.response);
+    assert!(exchange.response.ends_with(&answer_for(&body)));
+    assert_eq!(exchange.group, Some(NamedGroup::X25519MLKEM768));
+    assert_eq!(harness.wait_for_closes(2).last(), Some(&(1, Close::Normal)));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.active_decrypts, stats.decrypt_failures), (1, 0, 0));
+    assert!(harness.proxy.snapshot().certificates >= 1);
+
+    let directory = harness.capture_directory();
+    let records = records(&directory);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["method"], "POST");
+    assert_eq!(record["url"], format!("https://{HOST}/upload"));
+    assert_eq!(record["status"], 200);
+    assert_eq!(record["appKeyExchange"], "X25519MLKEM768");
+    assert_eq!(record["upstreamKeyExchange"], "X25519MLKEM768");
+    assert_eq!(record["requestBodyBytes"], body.len());
+    assert_eq!(record["flags"], serde_json::json!([]));
+    let id = record["id"].as_str().unwrap();
+    let request = std::fs::read(directory.join(format!("{id}.request"))).unwrap();
+    assert!(request.ends_with(&body), "the request file holds the head, then the body");
+    let response = std::fs::read(directory.join(format!("{id}.response"))).unwrap();
+    assert!(response.ends_with(answer_for(&body).as_bytes()));
+    let summary: Value = serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap()).unwrap();
+    assert_eq!(summary["endReason"], "stopped");
+}
+
+#[test]
+fn a_host_that_pins_is_passed_through_from_then_on() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let harness = Harness::start(
+        "pinning",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST] }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    // The app trusts only the origin's CA, as a pinning app trusts only its own key.
+    let refused = https_request(harness.open(None, port), &trusted_by_app, b"first");
+    assert!(refused.is_err(), "the app refuses the proxy's certificate");
+    wait_until(|| harness.stats().pinned_hosts == 1);
+
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"second").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"second")));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.passed_through, stats.decrypt_failures), (1, 1, 1));
+
+    let directory = harness.capture_directory();
+    let records = records(&directory);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["id"], "1-connection");
+    assert_eq!(records[0]["method"], "CONNECT");
+    assert_eq!(records[0]["flags"], serde_json::json!(["pinned"]));
+}
+
+fn origin_ca_copy(ca: &Ca) -> Ca {
+    Ca { key: ca.key.clone(), cert: ca.cert.clone() }
+}
+
+#[test]
+fn hosts_not_listed_are_passed_through_and_rules_reload() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let harness = Harness::start(
+        "not-listed",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": ["other.test"], "capture": "none" }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"direct")));
+    assert_eq!((harness.stats().passed_through, harness.stats().decrypted), (1, 0));
+
+    std::fs::write(harness.directory.join("rules.json"), serde_json::to_vec(&serde_json::json!({ "decryptHosts": [HOST] })).unwrap())
+        .unwrap();
+    // Commands are applied in order, so the reload takes effect before the next flow.
+    harness.proxy.reload();
+    let exchange = https_request(harness.open(None, port), &ca, b"decrypted").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"decrypted")));
+    wait_until(|| harness.stats().decrypted == 1);
+    assert!(!harness.directory.join("Capture").exists(), "capture none writes nothing");
+}
+
+#[test]
+fn concurrent_uploads_arrive_whole_within_a_small_budget() {
+    let port = sink_server();
+    let harness = Harness::start("budget-forward", Setup { config: serde_json::json!({ "forwardInFlightKiB": 64 }), ..Setup::default() });
+    let uploads: Vec<_> = (0..8u8)
+        .map(|i| {
+            let mut app = harness.open(None, port);
+            thread::spawn(move || {
+                let body = pattern(1 << 20, i);
+                app.write_all(&body).unwrap();
+                app.shutdown(Shutdown::Write).unwrap();
+                let mut answer = String::new();
+                app.read_to_string(&mut answer).unwrap();
+                assert_eq!(answer, answer_for(&body));
+            })
+        })
+        .collect();
+    for upload in uploads {
+        upload.join().unwrap();
+    }
+    let snapshot = harness.proxy.snapshot();
+    assert_eq!(snapshot.budget.limit, 64 * 1024);
+    assert!(snapshot.budget.waits > 0, "uploads waited for the budget");
+    wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
+    assert_eq!(harness.stats().bytes_up, 8 << 20);
+    let host = &harness.host.0;
+    wait_until(|| host.released.load(Ordering::SeqCst) == host.lent.load(Ordering::SeqCst));
+}
+
+#[test]
+fn concurrent_decrypted_uploads_arrive_whole_within_a_small_budget() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "budget-decrypt",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "forwardInFlightKiB": 64, "capture": "heads" }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            decrypt_port: port,
+        },
+    );
+    let ca = Arc::new(ca);
+    let uploads: Vec<_> = (0..6u8)
+        .map(|i| {
+            let app = harness.open(None, port);
+            let ca = ca.clone();
+            thread::spawn(move || {
+                let body = pattern(512 * 1024, i);
+                let exchange = https_request(app, &ca, &body).unwrap();
+                assert!(exchange.response.ends_with(&answer_for(&body)), "{}", exchange.response);
+            })
+        })
+        .collect();
+    for upload in uploads {
+        upload.join().unwrap();
+    }
+    wait_until(|| harness.stats().active_decrypts == 0);
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.decrypt_failures), (6, 0));
+    wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
+    let directory = harness.capture_directory();
+    let records = records(&directory);
+    assert_eq!(records.len(), 6);
+    for record in &records {
+        assert_eq!(record["requestBodyBytes"], 0, "heads only sees no body events");
+        let id = record["id"].as_str().unwrap();
+        let request = std::fs::read(directory.join(format!("{id}.request"))).unwrap();
+        assert!(request.ends_with(b"\r\n\r\n"), "heads only writes no body");
+    }
+}
+
+#[test]
+fn stop_closes_every_flow_and_calls_nothing_after() {
+    let port = silent_server();
+    let harness = Harness::start("stop", Setup::default());
+    let apps: Vec<_> = (0..3).map(|_| harness.open(None, port)).collect();
+    wait_until(|| harness.proxy.connections().iter().filter(|c| c.kind == super::flow::Kind::Forward).count() == 3);
+    let connections = harness.proxy.connections();
+    assert_eq!(connections.iter().map(|c| c.flow).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert!(connections.iter().all(|c| c.host == "127.0.0.1" && c.port == port));
+
+    harness.proxy.stop();
+    let mut closes = harness.closes();
+    closes.sort_by_key(|c| c.0);
+    assert_eq!(closes, vec![(1, Close::Error), (2, Close::Error), (3, Close::Error)]);
+    let calls = harness.host.0.calls.load(Ordering::SeqCst);
+    let _late = harness.open(None, port);
+    harness.proxy.read_done(1, ReadResult::End);
+    harness.proxy.write_done(2, 0);
+    harness.proxy.reload();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(harness.host.0.calls.load(Ordering::SeqCst), calls, "no callback after stop");
+    drop(apps);
+}
+
+#[test]
+fn an_app_end_of_stream_leaves_the_download_open() {
+    let port = silent_server();
+    let harness = Harness::start("app-reset", Setup::default());
+    let app = harness.open(None, port);
+    wait_until(|| harness.proxy.connections().first().is_some_and(|c| c.kind == super::flow::Kind::Forward));
+    drop(app);
+    // The app's end of stream is forwarded; the silent server never closes, so the flow
+    // stays open with its upload finished.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(harness.stats().active_flows, 1);
+    harness.proxy.stop();
+    assert_eq!(harness.closes(), vec![(1, Close::Error)]);
+}

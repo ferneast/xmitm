@@ -1,6 +1,8 @@
 #!/bin/sh
-# Builds xmitm.xcframework: the static library and include/xmitm.h for iOS devices
-# and the iOS Simulator (arm64 and x86_64).
+# Builds xmitm.xcframework: the static library for iOS devices and the iOS Simulator
+# (arm64 and x86_64), with include/xmitm.h as the Clang module XMitmFFI (Swift:
+# `import XMitmFFI`). The header and its module map sit in a directory of their own,
+# so the module map does not collide with other libraries' in a shared Headers path.
 #
 #   ./build-xcframework.sh            # writes build/xmitm.xcframework
 #
@@ -18,15 +20,17 @@ done
 
 LIB=libxmitm.a
 OUT=build
-rm -rf "${OUT}/xmitm.xcframework" "${OUT}/sim"
-mkdir -p "${OUT}/sim"
+rm -rf "${OUT}/xmitm.xcframework" "${OUT}/sim" "${OUT}/headers"
+mkdir -p "${OUT}/sim" "${OUT}/headers/XMitmFFI"
+cp include/xmitm.h "${OUT}/headers/XMitmFFI/"
+printf 'module XMitmFFI {\n    header "xmitm.h"\n    export *\n}\n' > "${OUT}/headers/XMitmFFI/module.modulemap"
 lipo -create "target/aarch64-apple-ios-sim/release/${LIB}" "target/x86_64-apple-ios/release/${LIB}" \
     -output "${OUT}/sim/${LIB}"
 
 xcodebuild -create-xcframework \
-    -library "target/aarch64-apple-ios/release/${LIB}" -headers include \
-    -library "${OUT}/sim/${LIB}" -headers include \
+    -library "target/aarch64-apple-ios/release/${LIB}" -headers "${OUT}/headers" \
+    -library "${OUT}/sim/${LIB}" -headers "${OUT}/headers" \
     -output "${OUT}/xmitm.xcframework"
-rm -rf "${OUT}/sim"
+rm -rf "${OUT}/sim" "${OUT}/headers"
 
 echo "Done: $(pwd)/${OUT}/xmitm.xcframework"

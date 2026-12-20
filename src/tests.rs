@@ -15,22 +15,22 @@ use crate::ca::LeafMinter;
 use crate::engine::provider;
 use crate::*;
 
-const CN: &str = "xmitm test CA";
-const HOST: &str = "origin.test";
+pub(crate) const CN: &str = "xmitm test CA";
+pub(crate) const HOST: &str = "origin.test";
 const X25519MLKEM768: u16 = 0x11ec;
 const X25519: u16 = 0x001d;
 
-struct Ca {
-    key: Vec<u8>,
-    cert: Vec<u8>,
+pub(crate) struct Ca {
+    pub(crate) key: Vec<u8>,
+    pub(crate) cert: Vec<u8>,
 }
 
-fn new_ca() -> Ca {
+pub(crate) fn new_ca() -> Ca {
     let ca = generate_ca(CN).unwrap();
     Ca { key: ca.key_pkcs8, cert: ca.cert_der }
 }
 
-fn roots(ca: &Ca) -> Arc<RootCertStore> {
+pub(crate) fn roots(ca: &Ca) -> Arc<RootCertStore> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca.cert.clone())).unwrap();
     Arc::new(roots)
@@ -43,15 +43,15 @@ fn engine(ca: &Ca) -> Engine {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Groups {
+pub(crate) enum Groups {
     PostQuantum,
     Classical,
 }
 
-struct AppOptions {
-    groups: Groups,
-    alpn: Vec<&'static [u8]>,
-    trusts_ca: bool,
+pub(crate) struct AppOptions {
+    pub(crate) groups: Groups,
+    pub(crate) alpn: Vec<&'static [u8]>,
+    pub(crate) trusts_ca: bool,
 }
 
 impl Default for AppOptions {
@@ -60,7 +60,7 @@ impl Default for AppOptions {
     }
 }
 
-fn app_client(ca: &Ca, options: &AppOptions) -> ClientConnection {
+pub(crate) fn app_client(ca: &Ca, options: &AppOptions) -> ClientConnection {
     let mut p = provider();
     if options.groups == Groups::Classical {
         p.kx_groups.retain(|g| matches!(g.name(), NamedGroup::X25519 | NamedGroup::secp256r1));
@@ -660,10 +660,14 @@ fn the_ca_subject_is_its_common_name() {
     assert!(generate_ca(&"n".repeat(65)).is_err());
 }
 
+/// The C interface end to end: a CA, a proxy with C callbacks, a flow whose upstream
+/// refuses, and no callback once stop returns.
 #[test]
-fn the_c_interface_round_trips_and_contains_panics() {
+fn the_c_interface_starts_serves_and_stops_a_proxy() {
     use crate::ffi::*;
-    use std::ffi::CString;
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::Mutex;
+
     let name = CString::new("xmitm ffi CA").unwrap();
     let (mut key, mut cert) = (vec![0u8; 4096], vec![0u8; 4096]);
     let (mut key_len, mut cert_len) = (0usize, 0usize);
@@ -676,39 +680,97 @@ fn the_c_interface_round_trips_and_contains_panics() {
     };
     assert_eq!(small, -2);
 
-    let engine = unsafe { xmitm_engine_new(key.as_ptr(), key_len, name.as_ptr(), 16) };
-    assert!(!engine.is_null(), "the platform verifier builds on this host");
-    let conn = unsafe { xmitm_conn_new(engine) };
-    // Connections outlive the engine handle.
-    unsafe { xmitm_engine_free(engine) };
-    let request = b"GET / HTTP/1.1\r\n\r\n";
-    assert_eq!(unsafe { xmitm_conn_feed(conn, 0, request.as_ptr(), request.len()) }, 0);
-    assert_eq!(unsafe { xmitm_conn_state(conn) }, State::Passthrough as u8);
-    let mut out = [0u8; 64];
-    let n = unsafe { xmitm_conn_take(conn, 1, out.as_mut_ptr(), out.len()) };
-    assert_eq!(&out[..n], request);
-    assert_eq!(unsafe { xmitm_conn_feed(conn, 9, request.as_ptr(), request.len()) }, -1, "unknown side");
+    #[derive(Default)]
+    struct Calls {
+        closes: Vec<(u64, u8)>,
+        other: usize,
+        logs: Vec<String>,
+    }
+    unsafe extern "C" fn read(context: *mut c_void, _: u64) {
+        (*(context as *const Mutex<Calls>)).lock().unwrap().other += 1;
+    }
+    unsafe extern "C" fn write(context: *mut c_void, _: u64, _: *const u8, _: usize, buffer: *mut c_void) {
+        (*(context as *const Mutex<Calls>)).lock().unwrap().other += 1;
+        xmitm_buffer_release(buffer);
+    }
+    unsafe extern "C" fn close(context: *mut c_void, flow: u64, how: u8) {
+        (*(context as *const Mutex<Calls>)).lock().unwrap().closes.push((flow, how));
+    }
+    unsafe extern "C" fn log(context: *mut c_void, _: u8, message: *const c_char, length: usize) {
+        let text = String::from_utf8_lossy(std::slice::from_raw_parts(message as *const u8, length)).into_owned();
+        (*(context as *const Mutex<Calls>)).lock().unwrap().logs.push(text);
+    }
+    let calls: &'static Mutex<Calls> = Box::leak(Box::default());
+    let host = XmitmHost {
+        context: calls as *const Mutex<Calls> as *mut c_void,
+        read: Some(read),
+        write: Some(write),
+        close: Some(close),
+        log: Some(log),
+    };
+    let directory = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
+    let config = b"{}";
+    let proxy = unsafe {
+        xmitm_proxy_start(&host, config.as_ptr(), config.len(), directory.as_ptr(), key.as_ptr(), key_len, name.as_ptr())
+    };
+    assert!(!proxy.is_null());
 
-    assert_eq!(guard_for_tests(7, || -> i32 { panic!("boom") }), 7);
-    let survived = unsafe { with_conn_for_tests(conn, 3, |_| -> i32 { panic!("inside a connection") }) };
-    assert_eq!(survived, 3);
-    assert_eq!(unsafe { xmitm_conn_state(conn) }, State::Failed as u8);
-    let mut message = [0 as std::ffi::c_char; 128];
-    let kind = unsafe { xmitm_conn_error(conn, message.as_mut_ptr(), message.len()) };
-    assert_eq!(kind, ErrorKind::Internal as u8);
-    let text = unsafe { std::ffi::CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
-    assert_eq!(text, "panic: inside a connection");
-    assert_eq!(unsafe { xmitm_conn_should_close(conn, 0) }, 1);
-    unsafe { xmitm_conn_free(conn) };
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = refused.local_addr().unwrap().port();
+    drop(refused);
+    let address = CString::new("127.0.0.1").unwrap();
+    unsafe { xmitm_flow_new(proxy, 7, std::ptr::null(), address.as_ptr(), port, std::ptr::null()) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while calls.lock().unwrap().closes.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(calls.lock().unwrap().closes, vec![(7, 2)], "an upstream that refuses closes the flow with an error");
 
-    let (mut now, mut peak) = (0u64, 0u64);
-    unsafe { xmitm_heap_stats(&mut now, &mut peak) };
-    assert!(peak >= now && now > 0);
+    let mut snapshot = XmitmSnapshot::default();
+    unsafe { xmitm_proxy_snapshot(proxy, &mut snapshot) };
+    assert_eq!((snapshot.flows_total, snapshot.flows_active, snapshot.upstream_failures), (1, 0, 1));
+    assert_eq!(snapshot.decrypting, 0, "no decrypt list, no engine");
+    assert_eq!(snapshot.has_memory, 1);
+    assert!(snapshot.kernel_peak >= snapshot.footprint && snapshot.footprint > 0);
+    let mut info: [std::mem::MaybeUninit<XmitmConnectionInfo>; 4] = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { xmitm_proxy_connections(proxy, info.as_mut_ptr() as *mut XmitmConnectionInfo, 4) }, 0);
+
+    unsafe { xmitm_proxy_stop(proxy) };
+    let after_stop = {
+        let calls = calls.lock().unwrap();
+        (calls.closes.len(), calls.other, calls.logs.len())
+    };
+    unsafe { xmitm_flow_new(proxy, 8, std::ptr::null(), address.as_ptr(), port, std::ptr::null()) };
+    unsafe { xmitm_flow_read_done(proxy, 8, std::ptr::null(), 0, 1, std::ptr::null_mut(), None) };
+    // A lent buffer comes back even when nothing uses it.
+    static RELEASED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn release(_: *mut c_void) {
+        RELEASED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let bytes = [1u8; 4];
+    unsafe { xmitm_flow_read_done(proxy, 8, bytes.as_ptr(), 4, 0, std::ptr::null_mut(), Some(release)) };
+    unsafe { xmitm_flow_read_done(std::ptr::null_mut(), 8, bytes.as_ptr(), 4, 0, std::ptr::null_mut(), Some(release)) };
+    assert_eq!(RELEASED.load(std::sync::atomic::Ordering::SeqCst), 2);
+    unsafe { xmitm_proxy_reload(proxy) };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let now = {
+        let calls = calls.lock().unwrap();
+        (calls.closes.len(), calls.other, calls.logs.len())
+    };
+    assert_eq!(now, after_stop, "no callback after stop");
+    unsafe { xmitm_proxy_free(proxy) };
+
+    unsafe { xmitm_proxy_snapshot(std::ptr::null_mut(), &mut snapshot) };
+    unsafe { xmitm_buffer_release(std::ptr::null_mut()) };
 }
 
-/// The header's constants match the values the Rust side uses.
+/// The header's constants and structures match the Rust side.
 #[test]
-fn the_header_matches_the_enums() {
+fn the_header_matches_the_rust_side() {
+    use crate::ffi::{XmitmConnectionInfo, XmitmSnapshot};
+    use crate::proxy::flow::Kind;
+    use crate::proxy::host::{Close, Level};
+
     let header = include_str!("../include/xmitm.h");
     let define = |name: &str| -> u64 {
         let line = header
@@ -717,40 +779,47 @@ fn the_header_matches_the_enums() {
             .unwrap_or_else(|| panic!("{name} missing"));
         line.split_whitespace().nth(2).unwrap().parse().unwrap()
     };
-    let states = [
-        ("HELLO", State::Hello), ("DECIDE", State::Decide), ("HANDSHAKE", State::Handshake),
-        ("ESTABLISHED", State::Established), ("PASSTHROUGH", State::Passthrough), ("FAILED", State::Failed),
-    ];
-    for (name, state) in states {
-        assert_eq!(define(&format!("XMITM_STATE_{name}")), state as u64);
+    for (name, close) in [("WRITE", Close::Write), ("NORMAL", Close::Normal), ("ERROR", Close::Error)] {
+        assert_eq!(define(&format!("XMITM_CLOSE_{name}")), close as u64);
     }
-    let errors = [
-        ("NONE", ErrorKind::None), ("APP_TLS", ErrorKind::AppTls), ("UPSTREAM_TLS", ErrorKind::UpstreamTls),
-        ("UPSTREAM_CERTIFICATE", ErrorKind::UpstreamCertificate), ("UPSTREAM_CLOSED", ErrorKind::UpstreamClosed),
-        ("APP_CLOSED", ErrorKind::AppClosed), ("USAGE", ErrorKind::Usage), ("INTERNAL", ErrorKind::Internal),
-    ];
-    for (name, kind) in errors {
-        assert_eq!(define(&format!("XMITM_ERROR_{name}")), kind as u64);
+    for (name, level) in [("DEBUG", Level::Debug), ("INFO", Level::Info), ("ERROR", Level::Error)] {
+        assert_eq!(define(&format!("XMITM_LOG_{name}")), level as u64);
     }
-    let pinning = [
-        ("NONE", Pinning::None), ("ALERT", Pinning::Alert), ("CLOSED_IN_HANDSHAKE", Pinning::ClosedInHandshake),
-        ("CLOSED_WITHOUT_DATA", Pinning::ClosedWithoutData),
-    ];
-    for (name, p) in pinning {
-        assert_eq!(define(&format!("XMITM_PINNING_{name}")), p as u64);
+    for (name, kind) in [("OPENING", Kind::Opening), ("FORWARD", Kind::Forward), ("DECRYPT", Kind::Decrypt)] {
+        assert_eq!(define(&format!("XMITM_KIND_{name}")), kind as u64);
     }
-    let events = [
-        ("REQUEST_HEAD", EventKind::RequestHead), ("REQUEST_BODY", EventKind::RequestBody),
-        ("REQUEST_END", EventKind::RequestEnd), ("RESPONSE_HEAD", EventKind::ResponseHead),
-        ("RESPONSE_BODY", EventKind::ResponseBody), ("RESPONSE_END", EventKind::ResponseEnd),
-        ("UPGRADED", EventKind::Upgraded),
-    ];
-    for (name, kind) in events {
-        assert_eq!(define(&format!("XMITM_EVENT_{name}")), kind as u64);
-    }
-    assert_eq!(define("XMITM_CAPTURE_NONE"), Capture::None as u64);
-    assert_eq!(define("XMITM_CAPTURE_HEADS"), Capture::Heads as u64);
-    assert_eq!(define("XMITM_CAPTURE_HEADS_AND_BODIES"), Capture::HeadsAndBodies as u64);
-    assert_eq!(define("XMITM_SIDE_APP"), Side::App as u64);
-    assert_eq!(define("XMITM_SIDE_UPSTREAM"), Side::Upstream as u64);
+    assert_eq!((define("XMITM_READ_DATA"), define("XMITM_READ_END")), (0, 1));
+
+    // Field names and types, in order, of a typedef'd struct.
+    let fields = |name: &str| -> Vec<(String, String)> {
+        let end = header.find(&format!("}} {name};")).unwrap_or_else(|| panic!("{name} missing"));
+        let start = header[..end].rfind("typedef struct {").unwrap();
+        header[start..end]
+            .lines()
+            .skip(1)
+            .map(|l| l.split("//").next().unwrap().trim())
+            .filter(|l| l.ends_with(';'))
+            .map(|l| {
+                let mut parts = l.trim_end_matches(';').split_whitespace();
+                (parts.next().unwrap().to_string(), parts.next().unwrap().to_string())
+            })
+            .collect()
+    };
+    let snapshot = fields("XmitmSnapshot");
+    let u64s = snapshot.iter().take_while(|(t, _)| t == "uint64_t").count();
+    assert_eq!(u64s, 28);
+    assert!(snapshot[u64s..].iter().all(|(t, _)| t == "uint8_t"));
+    assert_eq!(snapshot.len(), 33);
+    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 28 * 8 + 8);
+    assert_eq!(snapshot[0].1, "footprint");
+    assert_eq!(snapshot[27].1, "certificates");
+    assert_eq!(snapshot[32].1, "failed");
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, certificates), 27 * 8);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 28 * 8 + 4);
+
+    let names: Vec<String> = fields("XmitmConnectionInfo").into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["flow", "up", "down", "age_milliseconds", "port", "kind", "host[96]"]);
+    assert_eq!(std::mem::offset_of!(XmitmConnectionInfo, port), 32);
+    assert_eq!(std::mem::offset_of!(XmitmConnectionInfo, kind), 34);
+    assert_eq!(std::mem::offset_of!(XmitmConnectionInfo, host), 35);
 }

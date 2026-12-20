@@ -1,0 +1,631 @@
+//! The proxy: every connection of the apps a host serves, on threads of its own.
+//!
+//! The host hands over each new flow by id and performs the flow's reads, writes and
+//! closes when asked ([`Host`]); everything else happens here, on a multi-thread
+//! runtime: deciding between forwarding and decrypting, connecting upstream, the byte
+//! budget, TLS, HTTP framing and capture. Completions come back from any thread through
+//! [`Proxy::read_done`] and [`Proxy::write_done`], which only hand them to the runtime.
+
+pub mod budget;
+pub mod capture;
+pub mod config;
+pub mod flow;
+pub mod host;
+pub mod memory;
+pub mod policy;
+mod relay;
+pub mod upstream;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use rustls::client::danger::ServerCertVerifier;
+use tokio::sync::mpsc;
+
+use crate::engine::Engine;
+use crate::http1::Capture;
+use crate::Hello;
+use budget::{Budget, BudgetSnapshot};
+use capture::CaptureSession;
+use config::Settings;
+use flow::{Kind, ReadResult, Slot};
+use host::{Close, Host, Level, WriteBuffer};
+use memory::{Available, Sample, Thresholds};
+use policy::{Decision, HostList, PinningTracker};
+
+/// Connections decrypted at once, at most.
+const MAX_DECRYPTS: usize = 16;
+/// Leaf certificates kept signed.
+const LEAF_CACHE: usize = 16;
+/// How long `stop` waits for the runtime, and for the capture writer.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const RULES_FILE: &str = "rules.json";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub active_flows: u64,
+    pub total_flows: u64,
+    pub upstream_failures: u64,
+    /// App to server, and server to app, as read from either side.
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub largest_app_read: u64,
+    pub headroom_pauses: u64,
+    pub decrypted: u64,
+    pub active_decrypts: u64,
+    /// Port 443 connections whose hello was read and then passed through.
+    pub passed_through: u64,
+    pub decrypt_failures: u64,
+    pub pinned_hosts: u64,
+    pub engine_pauses: u64,
+}
+
+/// State the host's threads and the runtime share.
+pub struct Shared {
+    host: Box<dyn Host>,
+    /// Set once `stop` returns: no host call is made after it.
+    stopped: AtomicBool,
+    failed: AtomicBool,
+    flows: Mutex<HashMap<u64, Slot>>,
+    budget: Arc<Budget>,
+    /// Bytes of host buffers the proxy holds ([`flow::HostBuffer`]).
+    lent: Arc<AtomicUsize>,
+    stats: Mutex<Stats>,
+    engine: Mutex<Option<Arc<Engine>>>,
+    capture: Mutex<Option<Arc<CaptureSession>>>,
+    thresholds: Thresholds,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    pub(crate) fn flows(&self) -> MutexGuard<'_, HashMap<u64, Slot>> {
+        locked(&self.flows)
+    }
+
+    pub(crate) fn stats(&self) -> MutexGuard<'_, Stats> {
+        locked(&self.stats)
+    }
+
+    pub(crate) fn engine(&self) -> Option<Arc<Engine>> {
+        locked(&self.engine).clone()
+    }
+
+    pub(crate) fn capture(&self) -> Option<Arc<CaptureSession>> {
+        locked(&self.capture).clone()
+    }
+
+    fn live(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn call_read(&self, flow: u64) {
+        if self.live() {
+            self.host.read(flow);
+        }
+    }
+
+    pub(crate) fn call_write(&self, flow: u64, buffer: WriteBuffer) {
+        if self.live() {
+            self.host.write(flow, buffer);
+        }
+    }
+
+    pub(crate) fn call_close(&self, flow: u64, how: Close) {
+        if self.live() {
+            self.host.close(flow, how);
+        }
+    }
+
+    pub(crate) fn log(&self, level: Level, message: &str) {
+        if self.live() {
+            self.host.log(level, message);
+        }
+    }
+}
+
+/// The CA that signs leaf certificates: its private key (PKCS#8 DER, P-256) and common
+/// name.
+pub struct Authority {
+    pub key: Vec<u8>,
+    pub common_name: String,
+}
+
+/// Bytes the engine's heap holds now.
+pub type Heap = Arc<dyn Fn() -> usize + Send + Sync>;
+
+/// What tests replace.
+pub struct Options {
+    /// Verifies upstream certificates; the operating system's trust store when None.
+    pub verifier: Option<Arc<dyn ServerCertVerifier>>,
+    pub available: Available,
+    /// Tests share one allocator across every test running at once.
+    pub heap: Heap,
+    /// The port whose connections may be decrypted.
+    pub decrypt_port: u16,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            verifier: None,
+            available: memory::system_available(),
+            heap: Arc::new(|| crate::heap_stats().0),
+            decrypt_port: 443,
+        }
+    }
+}
+
+/// A new flow, as the host describes it.
+pub struct Destination {
+    pub id: u64,
+    /// The host name the app connected to; None when it connected to an address.
+    pub host: Option<String>,
+    pub address: String,
+    pub port: u16,
+    /// The signing identifier of the app that opened it.
+    pub app: String,
+}
+
+enum Command {
+    Flow(Destination),
+    Reload,
+    Stop,
+}
+
+pub struct Snapshot {
+    pub memory: Option<Sample>,
+    pub available: Option<usize>,
+    pub limit: usize,
+    pub stats: Stats,
+    pub budget: BudgetSnapshot,
+    /// The engine's heap now, and its peak since the last reset.
+    pub heap: (usize, usize),
+    pub certificates: u64,
+    pub decrypting: bool,
+    pub capturing: bool,
+    pub failed: bool,
+}
+
+pub struct ConnectionInfo {
+    pub flow: u64,
+    pub kind: Kind,
+    pub host: String,
+    pub port: u16,
+    pub up: u64,
+    pub down: u64,
+    pub age: Duration,
+}
+
+pub struct Proxy {
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedSender<Command>,
+    finished: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Proxy {
+    pub fn start(
+        host: Box<dyn Host>,
+        config: &[u8],
+        data_directory: PathBuf,
+        authority: Option<Authority>,
+        options: Options,
+    ) -> Result<Proxy, String> {
+        let settings = Settings::parse(config);
+        let measured = memory::limit(&options.available);
+        let thresholds = Thresholds::new(measured);
+        let in_flight = settings.in_flight.unwrap_or(thresholds.in_flight);
+        let shared = Arc::new(Shared {
+            host,
+            stopped: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            flows: Mutex::new(HashMap::new()),
+            budget: Budget::new(in_flight),
+            lent: Arc::new(AtomicUsize::new(0)),
+            stats: Mutex::new(Stats::default()),
+            engine: Mutex::new(None),
+            capture: Mutex::new(None),
+            thresholds,
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(settings.worker_threads)
+            .thread_name("xmitm-worker")
+            .on_thread_start(|| {
+                raise_qos();
+            })
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|e| format!("runtime: {e}"))?;
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (finished_sender, finished) = std::sync::mpsc::channel();
+
+        let hosts = HostList::new(&settings.decrypt_hosts);
+        let footprint = memory::sample().map(|s| s.footprint as usize);
+        shared.log(
+            Level::Info,
+            &format!(
+                "start limit={}{} footprint={} inFlight={} readFloor={} decrypt={} sndbuf={}",
+                mib(thresholds.limit),
+                if measured.is_none() { " (assumed)" } else { "" },
+                footprint.map_or("-".into(), mib),
+                kib(in_flight),
+                mib(thresholds.read_floor),
+                if hosts.is_empty() { "off".to_string() } else { format!("{} hosts, capture {:?}", hosts.len(), settings.capture) },
+                kib(settings.send_buffer),
+            ),
+        );
+        let parts = CtxParts { shared: shared.clone(), settings, hosts, authority, options, data_directory };
+        let thread_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("xmitm".into())
+            .spawn(move || run(runtime, parts, receiver, thread_shared, finished_sender))
+            .map_err(|e| format!("thread: {e}"))?;
+        Ok(Proxy { shared, commands, finished: Mutex::new(Some(finished)) })
+    }
+
+    pub(crate) fn shared_weak(&self) -> Weak<Shared> {
+        Arc::downgrade(&self.shared)
+    }
+
+    pub fn new_flow(&self, destination: Destination) {
+        let shown = destination.host.clone().unwrap_or_else(|| destination.address.clone());
+        self.shared.flows().insert(destination.id, Slot::new(shown, destination.port));
+        {
+            let mut stats = self.shared.stats();
+            stats.total_flows += 1;
+            stats.active_flows += 1;
+        }
+        let id = destination.id;
+        if self.commands.send(Command::Flow(destination)).is_err() {
+            self.shared.close_flow(id, Close::Error);
+        }
+    }
+
+    pub fn read_done(&self, flow: u64, result: ReadResult) {
+        self.shared.read_done(flow, result);
+    }
+
+    pub fn write_done(&self, flow: u64, status: i32) {
+        self.shared.write_done(flow, status);
+    }
+
+    /// Reads the rules file again; applies to connections from now on.
+    pub fn reload(&self) {
+        let _ = self.commands.send(Command::Reload);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let shared = &self.shared;
+        Snapshot {
+            memory: memory::sample(),
+            available: memory::system_available()(),
+            limit: shared.thresholds.limit,
+            stats: *shared.stats(),
+            budget: shared.budget.snapshot(),
+            heap: crate::heap_stats(),
+            certificates: shared.engine().map_or(0, |e| e.certs_minted()),
+            decrypting: shared.engine().is_some(),
+            capturing: shared.capture().is_some_and(|c| c.is_active()),
+            failed: shared.failed.load(Ordering::Acquire),
+        }
+    }
+
+    /// Starts the budget's and the heap's peaks over from what they hold now.
+    pub fn reset_peaks(&self) {
+        self.shared.budget.reset_peak();
+        crate::heap::reset_peak();
+    }
+
+    pub fn connections(&self) -> Vec<ConnectionInfo> {
+        let mut list: Vec<ConnectionInfo> = self
+            .shared
+            .flows()
+            .iter()
+            .map(|(id, slot)| ConnectionInfo {
+                flow: *id,
+                kind: slot.kind,
+                host: slot.host.clone(),
+                port: slot.port,
+                up: slot.up,
+                down: slot.down,
+                age: slot.started.elapsed(),
+            })
+            .collect();
+        list.sort_by_key(|c| c.flow);
+        list
+    }
+
+    /// Closes every flow, ends the capture session and stops the runtime, waiting at most
+    /// `STOP_TIMEOUT`. No host call is made once this returns.
+    pub fn stop(&self) {
+        let Some(finished) = locked(&self.finished).take() else { return };
+        let _ = self.commands.send(Command::Stop);
+        let _ = finished.recv_timeout(STOP_TIMEOUT + Duration::from_secs(1));
+        self.shared.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// What the runtime thread builds its context from.
+struct CtxParts {
+    shared: Arc<Shared>,
+    settings: Settings,
+    hosts: HostList,
+    authority: Option<Authority>,
+    options: Options,
+    data_directory: PathBuf,
+}
+
+fn run(
+    runtime: tokio::runtime::Runtime,
+    parts: CtxParts,
+    commands: mpsc::UnboundedReceiver<Command>,
+    shared: Arc<Shared>,
+    finished: std::sync::mpsc::Sender<()>,
+) {
+    if !raise_qos() {
+        shared.log(Level::Error, "could not raise the proxy's thread priority");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let ctx = Arc::new(Ctx::new(parts));
+        ctx.ensure_decryption();
+        runtime.block_on(dispatch(ctx, commands));
+    }));
+    if result.is_err() {
+        shared.failed.store(true, Ordering::Release);
+        shared.log(Level::Error, "the proxy's runtime failed");
+        close_all(&shared);
+    }
+    // Connections still running end here; their flows are closed already.
+    runtime.shutdown_timeout(STOP_TIMEOUT);
+    if let Some(capture) = shared.capture() {
+        capture.stop(STOP_TIMEOUT);
+    }
+    let _ = finished.send(());
+}
+
+async fn dispatch(ctx: Arc<Ctx>, mut commands: mpsc::UnboundedReceiver<Command>) {
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Flow(destination) => {
+                tokio::spawn(relay::serve(ctx.clone(), destination));
+            }
+            Command::Reload => ctx.reload(),
+            Command::Stop => break,
+        }
+    }
+    ctx.shared.log(Level::Info, &format!("stop flows={}", ctx.shared.flows().len()));
+    close_all(&ctx.shared);
+}
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+
+/// Runs the calling thread at the QoS NetworkExtension delivers flow completions at.
+/// At the default QoS the app sending the data kept the CPU: 16 uploads starting
+/// together waited up to 16 ms for a worker, and what they had read waited in memory,
+/// a peak of 8.4 MiB against 4.6 (iPhone 16, iOS 27.3). A thread the system refuses
+/// keeps running at its default.
+fn raise_qos() -> bool {
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0 }
+}
+
+fn close_all(shared: &Shared) {
+    let ids: Vec<u64> = shared.flows().keys().copied().collect();
+    for id in ids {
+        shared.close_flow(id, Close::Error);
+    }
+}
+
+/// The runtime's view: settings and what the session learned, shared by its connections.
+pub(crate) struct Ctx {
+    pub shared: Arc<Shared>,
+    pub settings: Settings,
+    hosts: Mutex<HostList>,
+    pinning: Mutex<PinningTracker>,
+    decrypt_slots: AtomicUsize,
+    authority: Option<Authority>,
+    verifier: Option<Arc<dyn ServerCertVerifier>>,
+    available: Available,
+    heap: Heap,
+    pub decrypt_port: u16,
+    data_directory: PathBuf,
+}
+
+impl Ctx {
+    fn new(parts: CtxParts) -> Ctx {
+        Ctx {
+            shared: parts.shared,
+            settings: parts.settings,
+            hosts: Mutex::new(parts.hosts),
+            pinning: Mutex::new(PinningTracker::default()),
+            decrypt_slots: AtomicUsize::new(0),
+            authority: parts.authority,
+            verifier: parts.options.verifier,
+            available: parts.options.available,
+            heap: parts.options.heap,
+            decrypt_port: parts.options.decrypt_port,
+            data_directory: parts.data_directory,
+        }
+    }
+
+    pub fn log(&self, level: Level, message: &str) {
+        self.shared.log(level, message);
+    }
+
+    pub fn thresholds(&self) -> Thresholds {
+        self.shared.thresholds
+    }
+
+    /// Decryption is on while the decrypt list has entries and the CA made an engine.
+    pub fn decrypts(&self, port: u16) -> Option<Arc<Engine>> {
+        if port != self.decrypt_port || locked(&self.hosts).is_empty() {
+            return None;
+        }
+        self.shared.engine()
+    }
+
+    /// The capture mode for a connection being intercepted now.
+    pub fn capture_mode(&self) -> Capture {
+        if self.shared.capture().is_some() {
+            self.settings.capture
+        } else {
+            Capture::None
+        }
+    }
+
+    /// Creates the engine, and the capture session, once the decrypt list has entries.
+    fn ensure_decryption(&self) {
+        // Start and reload both run on the dispatcher, so this check does not race.
+        if locked(&self.hosts).is_empty() || self.shared.engine().is_some() {
+            return;
+        }
+        let Some(authority) = self.authority.as_ref() else {
+            self.log(Level::Error, "decryption off, no CA");
+            return;
+        };
+        let engine = match &self.verifier {
+            Some(verifier) => Engine::with_verifier(&authority.key, &authority.common_name, LEAF_CACHE, verifier.clone()),
+            None => Engine::new(&authority.key, &authority.common_name, LEAF_CACHE),
+        };
+        let engine = match engine {
+            Ok(engine) => Arc::new(engine),
+            Err(e) => {
+                self.log(Level::Error, &format!("decryption off, engine not created: {e}"));
+                return;
+            }
+        };
+        *locked(&self.shared.engine) = Some(engine);
+        if self.settings.capture != Capture::None {
+            let weak: Weak<Shared> = Arc::downgrade(&self.shared);
+            let log: capture::Logger = Arc::new(move |level, message| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.log(level, message);
+                }
+            });
+            let root = self.data_directory.join("Capture");
+            let session = CaptureSession::start(
+                &root,
+                self.settings.capture_limits,
+                self.settings.capture_notification.clone(),
+                log,
+            );
+            *locked(&self.shared.capture) = session;
+        }
+    }
+
+    fn reload(&self) {
+        let path = self.data_directory.join(RULES_FILE);
+        let hosts = match std::fs::read(&path) {
+            Ok(bytes) => config::rules_hosts(&bytes).unwrap_or_else(|| self.settings.decrypt_hosts.clone()),
+            Err(_) => self.settings.decrypt_hosts.clone(),
+        };
+        let list = HostList::new(&hosts);
+        self.log(Level::Info, &format!("rules reloaded: {} hosts", list.len()));
+        *locked(&self.hosts) = list;
+        self.ensure_decryption();
+    }
+
+    /// `Intercept` takes a decrypt slot, which the caller gives back with `release_slot`.
+    pub fn admit(&self, hello: &Hello) -> Decision {
+        let Some(name) = hello.server_name.as_deref().filter(|_| hello.interceptable()) else {
+            return Decision::NotInterceptable;
+        };
+        if !locked(&self.hosts).contains(name) {
+            return Decision::NotListed;
+        }
+        if self.shared.capture().is_some_and(|c| !c.is_active()) {
+            return Decision::SessionOver;
+        }
+        if (self.available)().is_some_and(|a| a < self.thresholds().decrypt_floor) {
+            return Decision::LowMemory;
+        }
+        if locked(&self.pinning).is_pinned(name) {
+            return Decision::Pinned;
+        }
+        let taken = self.decrypt_slots.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_DECRYPTS).then_some(n + 1)
+        });
+        if taken.is_err() {
+            return Decision::Busy;
+        }
+        Decision::Intercept
+    }
+
+    pub fn release_slot(&self) {
+        let _ = self.decrypt_slots.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
+    /// True when this marked the host pinned.
+    pub fn record_pinning(&self, host: &str, pinning: crate::Pinning) -> bool {
+        locked(&self.pinning).record(host, pinning)
+    }
+
+    /// Returns once the process has headroom above the read floor.
+    pub async fn wait_for_headroom(&self) {
+        let floor = self.thresholds().read_floor;
+        let mut paused = false;
+        while (self.available)().is_some_and(|a| a < floor) {
+            paused = true;
+            tokio::time::sleep(memory::HEADROOM_POLL).await;
+        }
+        if paused {
+            self.shared.stats().headroom_pauses += 1;
+        }
+    }
+
+    /// Holds a decrypting connection's next read while what the engine holds, its heap
+    /// and the host buffers it was lent, is over the threshold. Server data waits in the
+    /// kernel meanwhile; app data partly in the framework, which keeps accepting it.
+    pub async fn wait_for_engine_heap(&self) {
+        let limit = self.thresholds().engine_heap;
+        let mut paused = false;
+        while (self.heap)() + self.shared.lent.load(Ordering::Acquire) > limit {
+            paused = true;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if paused {
+            self.shared.stats().engine_pauses += 1;
+        }
+    }
+
+    pub fn record_app_read(&self, flow: u64, bytes: usize) {
+        {
+            let mut stats = self.shared.stats();
+            stats.bytes_up += bytes as u64;
+            stats.largest_app_read = stats.largest_app_read.max(bytes as u64);
+        }
+        self.shared.count(flow, bytes, 0);
+    }
+
+    pub fn record_server_read(&self, flow: u64, bytes: usize) {
+        self.shared.stats().bytes_down += bytes as u64;
+        self.shared.count(flow, 0, bytes);
+    }
+}
+
+pub(crate) fn mib(bytes: usize) -> String {
+    format!("{:.2}MiB", bytes as f64 / 1_048_576.0)
+}
+
+pub(crate) fn kib(bytes: usize) -> String {
+    format!("{}KiB", bytes / 1024)
+}

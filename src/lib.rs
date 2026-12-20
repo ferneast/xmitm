@@ -1,12 +1,15 @@
-//! Sans-IO TLS interception for HTTPS debugging proxies.
+//! TLS interception for HTTPS debugging proxies.
 //!
-//! The host owns every socket. It feeds the bytes it read from either side of a
-//! connection into a [`Conn`] and writes out whatever the connection has pending for
-//! each side; nothing here spawns a thread or touches the network. Towards the app the
-//! engine is a TLS server presenting a leaf certificate signed on demand by the host's
-//! CA; towards the server it is an ordinary TLS client that verifies the server with
-//! the operating system's trust store. HTTP/1.1 messages are framed for capture and
-//! relayed byte for byte.
+//! Two layers. The proxy (`proxy`, the C interface) takes over every connection of the
+//! apps a host serves: the host owns only the app's side of each flow and performs the
+//! reads, writes and closes the proxy asks for; the proxy decides between forwarding
+//! and decrypting, connects upstream, keeps memory within a byte budget and writes
+//! capture files. Underneath it, [`Conn`] is sans-IO: it is fed the bytes of either side
+//! of one connection and hands back what is pending for each. Towards the app it is a
+//! TLS server presenting a leaf certificate signed on demand by the host's CA; towards
+//! the server it is an ordinary TLS client that verifies the server with the operating
+//! system's trust store. HTTP/1.1 messages are framed for capture and relayed byte for
+//! byte.
 //!
 //! The C interface is in `include/xmitm.h`.
 
@@ -16,6 +19,7 @@ mod engine;
 mod ffi;
 mod heap;
 mod http1;
+mod proxy;
 
 #[cfg(test)]
 mod tests;
