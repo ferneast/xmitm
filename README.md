@@ -10,7 +10,8 @@ flows of an App Proxy network extension, and runs inside that process's memory l
 ## The proxy
 
 The host hands over each new flow by id and performs three operations on it when the
-proxy asks: read once, write a buffer, close. Everything else happens in the library:
+proxy asks: read once, write a buffer, close. A UDP flow is read and written as
+datagrams, each with its far end. Everything else happens in the library:
 
 - **Routed by their first bytes.** The proxy reads what the client sends first while it
   connects upstream, on any port: a TLS ClientHello is decrypted, an HTTP/1.x request
@@ -25,6 +26,23 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
   alert, or a close during the handshake), the server's certificate fails verification,
   or the server requires a client certificate. The host removes entries by rewriting the
   file and reloading.
+- **UDP forwarded, QUIC closed.** Each UDP flow, one socket of the client, gets one
+  unconnected socket of the proxy's: datagrams go to whatever far end each names, names
+  resolved once per flow, and what comes back is handed to the client as sent by the far
+  end it came from, under the name the client used. While the proxy decrypts, a flow
+  whose first datagram is a QUIC Initial (version 1 or 2) is closed instead, so that the
+  client falls back to TCP, where it can be decrypted. A flow quiet both ways for two
+  minutes is closed. Datagrams that do not fit in the byte budget are dropped, not
+  waited for. Each far end gets one record per session, written when its flow ends,
+  and each host whose QUIC was closed one more.
+- **DNS answered through the system resolver.** A host can give its clients DNS
+  servers that exist nowhere and list them in `dnsServers`: a flow whose first
+  datagram goes to one of them on port 53 is not forwarded, and each query in it is
+  answered by asking the system resolver the same question with
+  `DNSServiceQueryRecord`, from the proxy's process. The answer carries the records it
+  returned, CNAME chain included, with their remaining TTLs and owner names compressed;
+  records beyond the query's UDP size are left out rather than truncated, since a
+  retry over TCP would reach nothing.
 - **Upstream sockets with a large send buffer.** The proxy resolves names with
   `DNSServiceGetAddrInfo`, connects with Happy Eyeballs, and gives every upstream socket
   a 1 MiB kernel send buffer. Data still waiting in the host's buffers counts against
@@ -117,6 +135,7 @@ keys and values of the wrong type are ignored.
 | `captureSeconds`, `captureRequests`, `captureMiB` | When a capture session ends. | 1800, 5000, 200 |
 | `captureRetainMiB`, `captureRetainSessions` | What the capture directory keeps, oldest ended sessions deleted first. | 500, 100 |
 | `captureNotification` | A Darwin notification posted when a session's index grows. | none |
+| `dnsServers` | Resolver addresses whose queries the proxy answers through the system resolver. | none: port 53 is forwarded like any other |
 | `memoryLimitMiB` | The memory limit thresholds are derived from where the system reports none; headroom is counted below it. Ignored where the system has a limit. | 15 MiB assumed |
 | `forwardInFlightKiB` | The byte budget. | derived from the memory limit |
 | `maxDecrypts` | Connections decrypted at once. | derived from the memory limit |
@@ -148,7 +167,7 @@ cargo test
 
 The TLS tests run both handshakes in memory, with rustls playing the client and the
 server. The proxy tests drive whole connections through a test host: the app's side is
-a client in the test, the upstream a local plain, HTTPS or HTTP/2 server.
+a client in the test, the upstream a local plain, HTTPS, HTTP/2 or UDP echo server.
 
 ## C interface
 

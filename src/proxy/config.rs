@@ -3,6 +3,8 @@
 //! is not limited the way an iOS extension is, and test knobs for measuring on a device;
 //! and what the rules file the app writes can change while the proxy runs.
 
+use std::net::IpAddr;
+
 use serde_json::Value;
 
 use crate::http1::Capture;
@@ -53,6 +55,10 @@ pub struct Settings {
     /// The Darwin notification posted when a capture session's index grows
     /// (`captureNotification`, set by the host).
     pub capture_notification: Option<String>,
+    /// Resolver addresses whose queries are answered by the system resolver
+    /// (`dnsServers`): DNS servers the host gave its apps that exist nowhere. None by
+    /// default: datagrams to port 53 are forwarded like any other.
+    pub dns_servers: Vec<IpAddr>,
 }
 
 impl Default for Settings {
@@ -70,6 +76,7 @@ impl Default for Settings {
             capture_limits: Limits::default(),
             capture_retention: Retention::default(),
             capture_notification: None,
+            dns_servers: Vec::new(),
         }
     }
 }
@@ -125,6 +132,11 @@ impl Settings {
         }
         settings.capture_notification =
             map.get("captureNotification").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        settings.dns_servers = strings(map.get("dnsServers"))
+            .iter()
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .collect();
         settings
     }
 }
@@ -170,7 +182,8 @@ mod tests {
     fn reads_the_vendor_configuration() {
         let json = br#"{"forwardInFlightKiB": 512, "sendBufferKiB": 256.0, "decryptHosts": ["a.test", 3, "*.b.test"],
             "capture": "heads", "captureSeconds": 30, "captureRequests": 0, "captureMiB": 5,
-            "captureNotification": "x.capture", "workerThreads": 20, "http2": false, "unknown": true}"#;
+            "captureNotification": "x.capture", "workerThreads": 20, "http2": false, "unknown": true,
+            "dnsServers": ["198.18.0.53", "2001:2::53", "resolver.test", 5, "::ffff:192.0.2.1"]}"#;
         let s = Settings::parse(json);
         assert_eq!(s.limits.in_flight, Some(512 * 1024));
         assert_eq!(s.send_buffer, 256 * 1024);
@@ -184,6 +197,10 @@ mod tests {
         assert_eq!(s.memory_limit, None);
         assert_eq!(s.leaf_certificates, DEFAULT_LEAF_CERTIFICATES);
         assert!(s.decrypt);
+        let servers: Vec<IpAddr> =
+            ["198.18.0.53", "2001:2::53", "192.0.2.1"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(s.dns_servers, servers);
+        assert!(Settings::default().dns_servers.is_empty());
     }
 
     #[test]

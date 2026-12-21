@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
 use crate::proxy::budget::{Held, ReadPacer};
-use crate::proxy::host::{Close, WriteBuffer};
+use crate::proxy::host::{Close, Datagram, WriteBuffer};
 use crate::proxy::{Ctx, Shared};
 
 /// How a host read ended.
@@ -92,11 +92,23 @@ pub enum Kind {
     Opening = 0,
     Forward = 1,
     Decrypt = 2,
+    /// A UDP flow.
+    Udp = 3,
+}
+
+/// How a host read of a UDP flow ended. Each datagram is counted in the byte budget.
+pub enum DatagramRead {
+    Data(Vec<(Datagram, Held)>),
+    /// The app closed its socket.
+    End,
+    Error(i32),
 }
 
 /// One open flow in the shared table.
 pub struct Slot {
     read: Option<PendingRead>,
+    /// A UDP flow's datagram read the host has not completed.
+    datagrams: Option<oneshot::Sender<DatagramRead>>,
     write: Option<oneshot::Sender<i32>>,
     pub kind: Kind,
     /// What the app connected to: the host name, or the address.
@@ -119,7 +131,18 @@ pub(crate) struct PendingRead {
 impl Slot {
     pub fn new(host: String, port: u16) -> Slot {
         let now = Instant::now();
-        Slot { read: None, write: None, kind: Kind::Opening, host, port, started: now, up: 0, down: 0, last_active: now }
+        Slot {
+            read: None,
+            datagrams: None,
+            write: None,
+            kind: Kind::Opening,
+            host,
+            port,
+            started: now,
+            up: 0,
+            down: 0,
+            last_active: now,
+        }
     }
 }
 
@@ -147,6 +170,32 @@ impl Shared {
     }
 
     /// From the host, any thread.
+    /// From the host, any thread. A datagram that does not fit in the budget is dropped
+    /// here: the host keeps reading either way, as an app's datagrams would otherwise wait
+    /// in the framework, where nothing counts them.
+    pub(crate) fn udp_read_done(&self, flow: u64, datagrams: Result<Option<Vec<Datagram>>, i32>) {
+        let Some(sender) = self.flows().get_mut(&flow).and_then(|slot| slot.datagrams.take()) else { return };
+        let result = match datagrams {
+            Ok(None) => DatagramRead::End,
+            Ok(Some(datagrams)) => {
+                let mut kept = Vec::with_capacity(datagrams.len());
+                let mut dropped = 0;
+                for datagram in datagrams {
+                    match self.budget.try_charge(datagram.data.capacity()) {
+                        Some(held) => kept.push((datagram, held)),
+                        None => dropped += 1,
+                    }
+                }
+                if dropped > 0 {
+                    self.stats().datagrams_dropped += dropped;
+                }
+                DatagramRead::Data(kept)
+            }
+            Err(code) => DatagramRead::Error(code),
+        };
+        let _ = sender.send(result);
+    }
+
     pub(crate) fn write_done(&self, flow: u64, status: i32) {
         let sender = self.flows().get_mut(&flow).and_then(|slot| slot.write.take());
         if let Some(sender) = sender {
@@ -162,9 +211,15 @@ impl Shared {
             }
             return;
         }
-        let removed = self.flows().remove(&flow).is_some();
-        if removed {
-            self.stats().active_flows -= 1;
+        let removed = self.flows().remove(&flow).map(|slot| slot.kind);
+        if let Some(kind) = removed {
+            let mut stats = self.stats();
+            if kind == Kind::Udp {
+                stats.udp_active -= 1;
+            } else {
+                stats.active_flows -= 1;
+            }
+            drop(stats);
             self.call_close(flow, how);
         }
     }
@@ -272,6 +327,33 @@ async fn write_flow(shared: Arc<Shared>, id: u64, data: Vec<u8>, held: Held) -> 
     let (sender, receiver) = oneshot::channel();
     register(&shared, id, |slot| slot.write = Some(sender))?;
     shared.call_write(id, WriteBuffer::new(data, held));
+    match receiver.await {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(io::Error::other(format!("flow write failed ({code})"))),
+        Err(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
+    }
+}
+
+/// Reads a UDP flow's next datagrams; None once the app closed its socket. Every read
+/// may come back empty of data, its datagrams all dropped for want of budget.
+pub(crate) async fn read_datagrams(shared: &Arc<Shared>, id: u64) -> io::Result<Option<Vec<(Datagram, Held)>>> {
+    let (sender, receiver) = oneshot::channel();
+    register(shared, id, |slot| slot.datagrams = Some(sender))?;
+    shared.call_read_datagrams(id);
+    match receiver.await {
+        Ok(DatagramRead::Data(datagrams)) => Ok(Some(datagrams)),
+        Ok(DatagramRead::End) => Ok(None),
+        Ok(DatagramRead::Error(code)) => Err(io::Error::other(format!("flow read failed ({code})"))),
+        Err(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "flow closed")),
+    }
+}
+
+/// Writes datagrams to a UDP flow. The host copies them during the call; their budget is
+/// held until it reports them written.
+pub(crate) async fn write_datagrams(shared: &Arc<Shared>, id: u64, datagrams: &[Datagram]) -> io::Result<()> {
+    let (sender, receiver) = oneshot::channel();
+    register(shared, id, |slot| slot.write = Some(sender))?;
+    shared.call_write_datagrams(id, datagrams);
     match receiver.await {
         Ok(0) => Ok(()),
         Ok(code) => Err(io::Error::other(format!("flow write failed ({code})"))),

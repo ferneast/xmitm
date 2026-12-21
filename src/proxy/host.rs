@@ -40,14 +40,27 @@ impl WriteBuffer {
     }
 }
 
+/// One UDP datagram and the far end it came from or goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Datagram {
+    pub data: Vec<u8>,
+    /// An address, or a host name when the app sent to one.
+    pub host: String,
+    pub port: u16,
+}
+
 /// Every call only starts the operation. Completions come back through
-/// `Proxy::read_done` and `Proxy::write_done`, from any thread, inside one of these calls
-/// too: no lock is held while they run.
+/// `Proxy::read_done`, `Proxy::udp_read_done` and `Proxy::write_done`, from any thread,
+/// inside one of these calls too: no lock is held while they run.
 pub trait Host: Send + Sync {
     /// Read the flow once.
     fn read(&self, flow: u64);
     /// Write the buffer to the flow.
     fn write(&self, flow: u64, buffer: WriteBuffer);
+    /// Read the next datagrams of a UDP flow.
+    fn read_datagrams(&self, flow: u64);
+    /// Write datagrams to a UDP flow. The host copies what it needs during the call.
+    fn write_datagrams(&self, flow: u64, datagrams: &[Datagram]);
     /// After `Normal` or `Error` the flow's id is not used again.
     fn close(&self, flow: u64, how: Close);
     fn log(&self, level: Level, message: &str);

@@ -8,6 +8,13 @@
 // callbacks: read once, write a buffer, close. The host performs them and reports each
 // completion with xmitm_flow_read_done or xmitm_flow_write_done.
 //
+// UDP flows (xmitm_udp_flow_new) are read and written as datagrams, each with the far
+// end it came from or goes to: read_datagrams, reported with xmitm_udp_read_done, and
+// write_datagrams, reported with xmitm_udp_write_done. The proxy decides what to do with
+// them: it forwards them, or, while it decrypts, closes a flow that starts with a QUIC
+// Initial, so that the app falls back to TCP. A flow to one of the configuration's
+// dnsServers is answered by the system resolver instead.
+//
 // Rules:
 //   - The host allocates flow ids, puts the flow where its callbacks can find it, and
 //     only then calls xmitm_flow_new.
@@ -15,6 +22,9 @@
 //   - Callbacks may run on any thread, the proxy's own included. They must only start
 //     the operation, never wait for it.
 //   - Completions may be reported from any thread, from inside a callback too.
+//   - Datagrams passed to write_datagrams, their bytes and hosts, are valid during the
+//     call only: the host copies them. Those passed to xmitm_udp_read_done are copied
+//     during that call.
 //   - A written buffer belongs to the proxy: release it with xmitm_buffer_release once
 //     the host no longer needs the bytes (a Data deallocator, say). It stays counted in
 //     the proxy's byte budget until then. Releasing does not need the proxy to exist.
@@ -48,6 +58,14 @@ typedef struct XmitmProxy XmitmProxy;
 #define XMITM_KIND_OPENING 0 // connecting, or reading the ClientHello
 #define XMITM_KIND_FORWARD 1
 #define XMITM_KIND_DECRYPT 2
+#define XMITM_KIND_UDP 3
+
+typedef struct {
+    const uint8_t *bytes;
+    size_t length;
+    const char *host; // NUL-terminated: an address, a zone after % when it has one, or a name
+    uint16_t port;
+} XmitmDatagram;
 
 typedef struct {
     void *context;
@@ -60,6 +78,11 @@ typedef struct {
     void (*close)(void *context, uint64_t flow, uint8_t how);
     // level: XMITM_LOG_*. The message is UTF-8, not NUL-terminated.
     void (*log)(void *context, uint8_t level, const char *message, size_t length);
+    // Read a UDP flow's next datagrams; report with xmitm_udp_read_done.
+    void (*read_datagrams)(void *context, uint64_t flow);
+    // Write datagrams to a UDP flow, each as sent by its host and port; copy them during
+    // the call, and report with xmitm_udp_write_done.
+    void (*write_datagrams)(void *context, uint64_t flow, const XmitmDatagram *datagrams, size_t count);
 } XmitmHost;
 
 typedef struct {
@@ -113,6 +136,17 @@ typedef struct {
     uint64_t not_http;     // forwarded as neither TLS nor HTTP
     uint64_t server_first; // forwarded because the server spoke first
     uint64_t bypass_table; // hosts in the bypass table now
+    // UDP flows, open now and in all; flows_active and flows_total count TCP flows only.
+    uint64_t udp_flows_active;
+    uint64_t udp_flows_total;
+    uint64_t quic_closed;       // UDP flows closed for starting with a QUIC Initial
+    uint64_t datagrams_up;      // forwarded from the apps
+    uint64_t datagrams_down;    // delivered to the apps
+    uint64_t datagrams_dropped; // no room in the byte budget, or the far end unreachable
+    // Queries to the configuration's dnsServers, answered by the system resolver, and
+    // those answered SERVFAIL because it failed or took too long.
+    uint64_t dns_queries;
+    uint64_t dns_failures;
     uint8_t has_memory;
     uint8_t has_available;
     uint8_t decrypting; // decryption is allowed and the CA made an engine
@@ -171,6 +205,20 @@ void xmitm_flow_read_done(XmitmProxy *proxy, uint64_t flow, const uint8_t *bytes
                           void *owner, void (*release)(void *owner));
 // status: 0, or negative.
 void xmitm_flow_write_done(XmitmProxy *proxy, uint64_t flow, int32_t status);
+
+// A UDP flow. host: the name the app gave, or NULL. app: the app's signing identifier, or
+// NULL. interface: the network interface the flow is on ("en0"), or NULL; link-local
+// destinations, which come without their zone, are reached through it. The destinations
+// come with each datagram.
+void xmitm_udp_flow_new(XmitmProxy *proxy, uint64_t flow, const char *host, const char *app,
+                        const char *interface);
+// status: XMITM_READ_DATA with `count` datagrams, XMITM_READ_END (or DATA with none) when
+// the app closed its socket, or negative. The datagrams are copied during the call;
+// what does not fit in the proxy's byte budget is dropped.
+void xmitm_udp_read_done(XmitmProxy *proxy, uint64_t flow, const XmitmDatagram *datagrams, size_t count,
+                         int32_t status);
+// status: 0, or negative.
+void xmitm_udp_write_done(XmitmProxy *proxy, uint64_t flow, int32_t status);
 void xmitm_buffer_release(void *buffer);
 
 #ifdef __cplusplus

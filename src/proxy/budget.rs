@@ -125,6 +125,18 @@ impl Budget {
         Held { budget: self.clone(), bytes }
     }
 
+    /// Counts bytes already in memory if they fit under the limit; None when they do not.
+    /// Ignores the queue: what it grants is small and given back at once, and waiting
+    /// readers are not held up by it for long.
+    pub fn try_charge(self: &Arc<Self>, bytes: usize) -> Option<Held> {
+        let mut state = self.lock();
+        if state.in_use + bytes > state.limit {
+            return None;
+        }
+        state.grant(bytes);
+        Some(Held { budget: self.clone(), bytes })
+    }
+
     fn release(&self, bytes: usize) {
         if bytes == 0 {
             return;

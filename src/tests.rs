@@ -813,6 +813,9 @@ fn the_c_interface_starts_serves_and_stops_a_proxy() {
         closes: Vec<(u64, u8)>,
         other: usize,
         logs: Vec<String>,
+        datagram_reads: usize,
+        /// Copied during the write callback, as the header asks.
+        delivered: Vec<(Vec<u8>, String, u16)>,
     }
     unsafe extern "C" fn read(context: *mut c_void, _: u64) {
         (*(context as *const Mutex<Calls>)).lock().unwrap().other += 1;
@@ -828,6 +831,16 @@ fn the_c_interface_starts_serves_and_stops_a_proxy() {
         let text = String::from_utf8_lossy(std::slice::from_raw_parts(message as *const u8, length)).into_owned();
         (*(context as *const Mutex<Calls>)).lock().unwrap().logs.push(text);
     }
+    unsafe extern "C" fn read_datagrams(context: *mut c_void, _: u64) {
+        (*(context as *const Mutex<Calls>)).lock().unwrap().datagram_reads += 1;
+    }
+    unsafe extern "C" fn write_datagrams(context: *mut c_void, _: u64, datagrams: *const XmitmDatagram, count: usize) {
+        let copies = std::slice::from_raw_parts(datagrams, count).iter().map(|d| {
+            let bytes = std::slice::from_raw_parts(d.bytes, d.length).to_vec();
+            (bytes, std::ffi::CStr::from_ptr(d.host).to_str().unwrap().to_string(), d.port)
+        });
+        (*(context as *const Mutex<Calls>)).lock().unwrap().delivered.extend(copies);
+    }
     let calls: &'static Mutex<Calls> = Box::leak(Box::default());
     let host = XmitmHost {
         context: calls as *const Mutex<Calls> as *mut c_void,
@@ -835,6 +848,8 @@ fn the_c_interface_starts_serves_and_stops_a_proxy() {
         write: Some(write),
         close: Some(close),
         log: Some(log),
+        read_datagrams: Some(read_datagrams),
+        write_datagrams: Some(write_datagrams),
     };
     let directory = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
     let config = b"{}";
@@ -854,9 +869,39 @@ fn the_c_interface_starts_serves_and_stops_a_proxy() {
     }
     assert_eq!(calls.lock().unwrap().closes, vec![(7, 2)], "an upstream that refuses closes the flow with an error");
 
+    // A UDP flow: a datagram to an echo server comes back, then the app closes its socket.
+    let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 64];
+        if let Ok((length, from)) = echo.recv_from(&mut buffer) {
+            let _ = echo.send_to(&buffer[..length], from);
+        }
+    });
+    let wait = |done: &dyn Fn(&Calls) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(&calls.lock().unwrap()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    unsafe { xmitm_udp_flow_new(proxy, 9, std::ptr::null(), std::ptr::null(), std::ptr::null()) };
+    wait(&|c| c.datagram_reads == 1);
+    let payload = [9u8, 8, 7];
+    let datagram = XmitmDatagram { bytes: payload.as_ptr(), length: 3, host: address.as_ptr(), port: echo_port };
+    unsafe { xmitm_udp_read_done(proxy, 9, &datagram, 1, 0) };
+    wait(&|c| !c.delivered.is_empty());
+    assert_eq!(calls.lock().unwrap().delivered, vec![(payload.to_vec(), "127.0.0.1".to_string(), echo_port)]);
+    unsafe { xmitm_udp_write_done(proxy, 9, 0) };
+    wait(&|c| c.datagram_reads == 2);
+    unsafe { xmitm_udp_read_done(proxy, 9, std::ptr::null(), 0, 1) };
+    wait(&|c| c.closes.len() == 2);
+    assert_eq!(calls.lock().unwrap().closes[1], (9, 1), "the app closed its socket");
+
     let mut snapshot = XmitmSnapshot::default();
     unsafe { xmitm_proxy_snapshot(proxy, &mut snapshot) };
     assert_eq!((snapshot.flows_total, snapshot.flows_active, snapshot.upstream_failures), (1, 0, 1));
+    assert_eq!((snapshot.udp_flows_total, snapshot.udp_flows_active), (1, 0));
+    assert_eq!((snapshot.datagrams_up, snapshot.datagrams_down, snapshot.datagrams_dropped), (1, 1, 0));
     assert_eq!(snapshot.decrypting, 1, "every host is decrypted unless the config says otherwise");
     assert_eq!(snapshot.has_memory, 1);
     assert!(snapshot.kernel_peak >= snapshot.footprint && snapshot.footprint > 0);
@@ -913,7 +958,9 @@ fn the_header_matches_the_rust_side() {
     for (name, level) in [("DEBUG", Level::Debug), ("INFO", Level::Info), ("ERROR", Level::Error)] {
         assert_eq!(define(&format!("XMITM_LOG_{name}")), level as u64);
     }
-    for (name, kind) in [("OPENING", Kind::Opening), ("FORWARD", Kind::Forward), ("DECRYPT", Kind::Decrypt)] {
+    for (name, kind) in
+        [("OPENING", Kind::Opening), ("FORWARD", Kind::Forward), ("DECRYPT", Kind::Decrypt), ("UDP", Kind::Udp)]
+    {
         assert_eq!(define(&format!("XMITM_KIND_{name}")), kind as u64);
     }
     assert_eq!((define("XMITM_READ_DATA"), define("XMITM_READ_END")), (0, 1));
@@ -935,19 +982,31 @@ fn the_header_matches_the_rust_side() {
     };
     let snapshot = fields("XmitmSnapshot");
     let u64s = snapshot.iter().take_while(|(t, _)| t == "uint64_t").count();
-    assert_eq!(u64s, 44);
+    assert_eq!(u64s, 52);
     assert!(snapshot[u64s..].iter().all(|(t, _)| t == "uint8_t"));
-    assert_eq!(snapshot.len(), 49);
-    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 44 * 8 + 8);
+    assert_eq!(snapshot.len(), 57);
+    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 52 * 8 + 8);
     assert_eq!(snapshot[0].1, "footprint");
     assert_eq!(snapshot[27].1, "certificates");
     assert_eq!(snapshot[36].1, "capture_sessions");
     assert_eq!(snapshot[43].1, "bypass_table");
-    assert_eq!(snapshot[48].1, "failed");
+    assert_eq!(snapshot[49].1, "datagrams_dropped");
+    assert_eq!(snapshot[51].1, "dns_failures");
+    assert_eq!(snapshot[56].1, "failed");
     assert_eq!(std::mem::offset_of!(XmitmSnapshot, certificates), 27 * 8);
     assert_eq!(std::mem::offset_of!(XmitmSnapshot, capture_sessions), 36 * 8);
     assert_eq!(std::mem::offset_of!(XmitmSnapshot, bypass_table), 43 * 8);
-    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 44 * 8 + 4);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, datagrams_dropped), 49 * 8);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, dns_failures), 51 * 8);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 52 * 8 + 4);
+
+    let datagram = header.find("} XmitmDatagram;").unwrap();
+    let body = &header[header[..datagram].rfind("typedef struct {").unwrap()..datagram];
+    let lines: Vec<&str> =
+        body.lines().map(|l| l.split("//").next().unwrap().trim()).filter(|l| l.ends_with(';')).collect();
+    assert_eq!(lines, ["const uint8_t *bytes;", "size_t length;", "const char *host;", "uint16_t port;"]);
+    assert_eq!(std::mem::offset_of!(crate::ffi::XmitmDatagram, host), 16);
+    assert_eq!(std::mem::size_of::<crate::ffi::XmitmDatagram>(), 32);
 
     let names: Vec<String> = fields("XmitmConnectionInfo").into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["flow", "up", "down", "age_milliseconds", "port", "kind", "host[96]"]);

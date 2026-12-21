@@ -518,6 +518,12 @@ pub enum Flag {
     /// A connection record: the server spoke first (SMTP, FTP, IMAP), so the connection
     /// was forwarded without waiting for the app. Written when it ends, as `NotHttp` is.
     ServerFirst,
+    /// A connection record: a UDP flow, forwarded datagram by datagram. Written when it
+    /// ends, once per far end in a capture session, with that far end's bytes.
+    Udp,
+    /// A connection record: QUIC, which the proxy closes so that the app falls back to
+    /// TCP. Written once per host in a capture session.
+    Quic,
 }
 
 impl Flag {
@@ -535,6 +541,8 @@ impl Flag {
             Flag::ClientCertificateRequired => "clientCertificateRequired",
             Flag::NotHttp => "notHTTP",
             Flag::ServerFirst => "serverFirst",
+            Flag::Udp => "udp",
+            Flag::Quic => "quic",
         }
     }
 

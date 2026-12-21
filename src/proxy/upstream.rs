@@ -159,7 +159,7 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     Lookup::start(host, port)?.finish().await
 }
 
-type DNSServiceRef = *mut c_void;
+pub(super) type DNSServiceRef = *mut c_void;
 
 const FLAGS_MORE_COMING: u32 = 0x1;
 const FLAGS_ADD: u32 = 0x2;
@@ -192,9 +192,9 @@ extern "C" {
         callback: GetAddrInfoReply,
         context: *mut c_void,
     ) -> i32;
-    fn DNSServiceRefSockFD(sd_ref: DNSServiceRef) -> c_int;
-    fn DNSServiceProcessResult(sd_ref: DNSServiceRef) -> i32;
-    fn DNSServiceRefDeallocate(sd_ref: DNSServiceRef);
+    pub(super) fn DNSServiceRefSockFD(sd_ref: DNSServiceRef) -> c_int;
+    pub(super) fn DNSServiceProcessResult(sd_ref: DNSServiceRef) -> i32;
+    pub(super) fn DNSServiceRefDeallocate(sd_ref: DNSServiceRef);
     fn poll(fds: *mut PollFd, nfds: u32, timeout: c_int) -> c_int;
 }
 
@@ -218,7 +218,7 @@ struct Answers {
 }
 
 /// The daemon's socket, owned by the service reference.
-struct ServiceFd(RawFd);
+pub(super) struct ServiceFd(pub(super) RawFd);
 
 impl AsRawFd for ServiceFd {
     fn as_raw_fd(&self) -> RawFd {
@@ -290,7 +290,7 @@ impl Lookup {
                         if error != 0 {
                             return Err(resolution_error(error));
                         }
-                        if !Self::readable_now(fd.get_ref().0) {
+                        if !readable_now(fd.get_ref().0) {
                             break;
                         }
                     }
@@ -323,11 +323,12 @@ impl Lookup {
             Ok(addresses)
         }
     }
+}
 
-    fn readable_now(fd: RawFd) -> bool {
-        let mut poll_fd = PollFd { fd, events: POLLIN, revents: 0 };
-        unsafe { poll(&mut poll_fd, 1, 0) > 0 && poll_fd.revents & POLLIN != 0 }
-    }
+/// The daemon's socket holds another reply: readiness is reported again only for new data.
+pub(super) fn readable_now(fd: RawFd) -> bool {
+    let mut poll_fd = PollFd { fd, events: POLLIN, revents: 0 };
+    unsafe { poll(&mut poll_fd, 1, 0) > 0 && poll_fd.revents & POLLIN != 0 }
 }
 
 impl Drop for Lookup {

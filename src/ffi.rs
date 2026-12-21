@@ -2,15 +2,15 @@
 //!
 //! Every exported function catches panics, so none unwinds into the host.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Mutex, Once, Weak};
 
 use crate::engine;
 use crate::proxy::flow::{Chunk, HostBuffer, ReadResult};
-use crate::proxy::host::{Close, Host, Level, WriteBuffer};
-use crate::proxy::{Authority, Destination, Options, Proxy, Shared};
+use crate::proxy::host::{Close, Datagram, Host, Level, WriteBuffer};
+use crate::proxy::{Authority, Destination, Options, Proxy, Shared, UdpDestination};
 
 fn guard<T>(fallback: T, body: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or(fallback)
@@ -89,6 +89,18 @@ pub struct XmitmHost {
         Option<unsafe extern "C" fn(context: *mut c_void, flow: u64, bytes: *const u8, length: usize, buffer: *mut c_void)>,
     pub close: Option<unsafe extern "C" fn(context: *mut c_void, flow: u64, how: u8)>,
     pub log: Option<unsafe extern "C" fn(context: *mut c_void, level: u8, message: *const c_char, length: usize)>,
+    pub read_datagrams: Option<unsafe extern "C" fn(context: *mut c_void, flow: u64)>,
+    pub write_datagrams:
+        Option<unsafe extern "C" fn(context: *mut c_void, flow: u64, datagrams: *const XmitmDatagram, count: usize)>,
+}
+
+#[repr(C)]
+pub struct XmitmDatagram {
+    pub bytes: *const u8,
+    pub length: usize,
+    /// NUL-terminated: an address, or a host name.
+    pub host: *const c_char,
+    pub port: u16,
 }
 
 /// The host's callbacks. The header requires that they may be called from any thread,
@@ -112,6 +124,24 @@ impl Host for CHost {
         let length = boxed.bytes().len();
         let raw = Box::into_raw(boxed) as *mut c_void;
         unsafe { write(self.0.context, flow, bytes, length, raw) };
+    }
+
+    fn read_datagrams(&self, flow: u64) {
+        if let Some(read) = self.0.read_datagrams {
+            unsafe { read(self.0.context, flow) };
+        }
+    }
+
+    fn write_datagrams(&self, flow: u64, datagrams: &[Datagram]) {
+        let Some(write) = self.0.write_datagrams else { return };
+        let hosts: Vec<CString> =
+            datagrams.iter().map(|d| CString::new(d.host.replace('\0', "")).unwrap_or_default()).collect();
+        let array: Vec<XmitmDatagram> = datagrams
+            .iter()
+            .zip(&hosts)
+            .map(|(d, host)| XmitmDatagram { bytes: d.data.as_ptr(), length: d.data.len(), host: host.as_ptr(), port: d.port })
+            .collect();
+        unsafe { write(self.0.context, flow, array.as_ptr(), array.len()) };
     }
 
     fn close(&self, flow: u64, how: Close) {
@@ -252,6 +282,14 @@ pub struct XmitmSnapshot {
     pub not_http: u64,
     pub server_first: u64,
     pub bypass_table: u64,
+    pub udp_flows_active: u64,
+    pub udp_flows_total: u64,
+    pub quic_closed: u64,
+    pub datagrams_up: u64,
+    pub datagrams_down: u64,
+    pub datagrams_dropped: u64,
+    pub dns_queries: u64,
+    pub dns_failures: u64,
     pub has_memory: u8,
     pub has_available: u8,
     pub decrypting: u8,
@@ -312,6 +350,14 @@ pub unsafe extern "C" fn xmitm_proxy_snapshot(proxy: *mut Proxy, out: *mut Xmitm
             not_http: s.stats.not_http,
             server_first: s.stats.server_first,
             bypass_table: s.bypass_table as u64,
+            udp_flows_active: s.stats.udp_active,
+            udp_flows_total: s.stats.udp_total,
+            quic_closed: s.stats.quic_closed,
+            datagrams_up: s.stats.datagrams_up,
+            datagrams_down: s.stats.datagrams_down,
+            datagrams_dropped: s.stats.datagrams_dropped,
+            dns_queries: s.stats.dns_queries,
+            dns_failures: s.stats.dns_failures,
             has_memory: u8::from(s.memory.is_some()),
             has_available: u8::from(s.available.is_some()),
             decrypting: u8::from(s.decrypting),
@@ -455,6 +501,70 @@ pub unsafe extern "C" fn xmitm_flow_read_done(
 /// `proxy` came from xmitm_proxy_start and was not freed.
 #[no_mangle]
 pub unsafe extern "C" fn xmitm_flow_write_done(proxy: *mut Proxy, flow: u64, status: i32) {
+    guard((), || {
+        if let Some(proxy) = proxy.as_ref() {
+            proxy.write_done(flow, status);
+        }
+    })
+}
+
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed; `host`, `app` and `interface`
+/// are NUL-terminated or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_udp_flow_new(
+    proxy: *mut Proxy,
+    flow: u64,
+    host: *const c_char,
+    app: *const c_char,
+    interface: *const c_char,
+) {
+    guard((), || {
+        let Some(proxy) = proxy.as_ref() else { return };
+        proxy.new_udp_flow(UdpDestination {
+            id: flow,
+            host: string(host).filter(|h| !h.is_empty()),
+            app: string(app).unwrap_or_default(),
+            interface: string(interface).filter(|i| !i.is_empty()),
+        });
+    })
+}
+
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed, or is NULL; with status 0,
+/// `datagrams` points to `count` entries whose bytes and hosts are readable during the
+/// call.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_udp_read_done(
+    proxy: *mut Proxy,
+    flow: u64,
+    datagrams: *const XmitmDatagram,
+    count: usize,
+    status: i32,
+) {
+    guard((), || {
+        let Some(proxy) = proxy.as_ref() else { return };
+        let result = match status {
+            0 if datagrams.is_null() || count == 0 => Ok(None),
+            0 => Ok(Some(
+                std::slice::from_raw_parts(datagrams, count)
+                    .iter()
+                    .filter_map(|d| {
+                        Some(Datagram { data: slice(d.bytes, d.length).to_vec(), host: string(d.host)?, port: d.port })
+                    })
+                    .collect(),
+            )),
+            1 => Ok(None),
+            code => Err(code),
+        };
+        proxy.udp_read_done(flow, result);
+    })
+}
+
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_udp_write_done(proxy: *mut Proxy, flow: u64, status: i32) {
     guard((), || {
         if let Some(proxy) = proxy.as_ref() {
             proxy.write_done(flow, status);

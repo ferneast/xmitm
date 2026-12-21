@@ -9,6 +9,7 @@
 pub mod budget;
 pub mod capture;
 pub mod config;
+mod dns;
 pub mod flow;
 mod h2;
 pub mod host;
@@ -17,6 +18,7 @@ pub mod policy;
 mod relay;
 mod slots;
 mod tls;
+mod udp;
 pub mod upstream;
 
 #[cfg(test)]
@@ -39,7 +41,7 @@ use budget::{Budget, BudgetSnapshot};
 use capture::CaptureSession;
 use config::{Rules, Settings};
 use flow::{Kind, ReadResult, Slot};
-use host::{Close, Host, Level, WriteBuffer};
+use host::{Close, Datagram, Host, Level, WriteBuffer};
 use memory::{Available, Sample, Thresholds};
 use policy::{BypassReason, BypassTable, Decision, HostList};
 use slots::{Acquired, Slots};
@@ -53,6 +55,9 @@ const SLOT_WAIT: Duration = Duration::from_secs(2);
 /// sends on a connection it keeps seldom crosses the proxy's close_notify: a POST that
 /// does is not retried.
 const MIN_IDLE: Duration = Duration::from_secs(5);
+/// A UDP flow that carried no datagram either way for this long is closed: the app's
+/// socket may stay open for as long as the app likes.
+const UDP_IDLE: Duration = Duration::from_secs(120);
 /// How long `stop` waits for the runtime, and for the capture writer.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RULES_FILE: &str = "rules.json";
@@ -95,6 +100,21 @@ pub struct Stats {
     pub bypassed_hosts: u64,
     pub engine_pauses: u64,
     pub capture_sessions: u64,
+    /// UDP flows open now and in all; they are not in `active_flows` and `total_flows`.
+    pub udp_active: u64,
+    pub udp_total: u64,
+    /// UDP flows closed because their first datagram was a QUIC Initial, so that the app
+    /// falls back to TCP, which is decrypted.
+    pub quic_closed: u64,
+    /// Datagrams dropped: no room in the byte budget, or the far end unreachable.
+    pub datagrams_dropped: u64,
+    /// Datagrams forwarded from the app and delivered to it.
+    pub datagrams_up: u64,
+    pub datagrams_down: u64,
+    /// Queries to the configuration's resolver addresses, and those answered SERVFAIL: the
+    /// system resolver failed or took too long.
+    pub dns_queries: u64,
+    pub dns_failures: u64,
 }
 
 /// State the host's threads and the runtime share.
@@ -155,6 +175,18 @@ impl Shared {
         }
     }
 
+    pub(crate) fn call_read_datagrams(&self, flow: u64) {
+        if self.live() {
+            self.host.read_datagrams(flow);
+        }
+    }
+
+    pub(crate) fn call_write_datagrams(&self, flow: u64, datagrams: &[Datagram]) {
+        if self.live() {
+            self.host.write_datagrams(flow, datagrams);
+        }
+    }
+
     pub(crate) fn call_close(&self, flow: u64, how: Close) {
         if self.live() {
             self.host.close(flow, how);
@@ -187,6 +219,7 @@ pub struct Options {
     pub heap: Heap,
     pub slot_wait: Duration,
     pub min_idle: Duration,
+    pub udp_idle: Duration,
 }
 
 impl Default for Options {
@@ -197,6 +230,7 @@ impl Default for Options {
             heap: Arc::new(|| crate::heap_stats().0),
             slot_wait: SLOT_WAIT,
             min_idle: MIN_IDLE,
+            udp_idle: UDP_IDLE,
         }
     }
 }
@@ -212,8 +246,21 @@ pub struct Destination {
     pub app: String,
 }
 
+/// A new UDP flow. Its destinations come with each datagram.
+pub struct UdpDestination {
+    pub id: u64,
+    /// The host name the app gave, when it gave one.
+    pub host: Option<String>,
+    /// The signing identifier of the app that opened it.
+    pub app: String,
+    /// The network interface the flow is on (`en0`), when the host knows it: link-local
+    /// destinations the app named without a zone are reached through it.
+    pub interface: Option<String>,
+}
+
 enum Command {
     Flow(Destination),
+    Udp(UdpDestination),
     Reload,
     SetDecrypt(bool),
     Stop,
@@ -351,8 +398,30 @@ impl Proxy {
         }
     }
 
+    pub fn new_udp_flow(&self, destination: UdpDestination) {
+        let shown = destination.host.clone().unwrap_or_default();
+        let mut slot = Slot::new(shown, 0);
+        slot.kind = Kind::Udp;
+        self.shared.flows().insert(destination.id, slot);
+        {
+            let mut stats = self.shared.stats();
+            stats.udp_total += 1;
+            stats.udp_active += 1;
+        }
+        let id = destination.id;
+        if self.commands.send(Command::Udp(destination)).is_err() {
+            self.shared.close_flow(id, Close::Error);
+        }
+    }
+
     pub fn read_done(&self, flow: u64, result: ReadResult) {
         self.shared.read_done(flow, result);
+    }
+
+    /// The datagrams the host read from a UDP flow: None once the app closed its socket,
+    /// or a negative error.
+    pub fn udp_read_done(&self, flow: u64, datagrams: Result<Option<Vec<Datagram>>, i32>) {
+        self.shared.udp_read_done(flow, datagrams);
     }
 
     pub fn write_done(&self, flow: u64, status: i32) {
@@ -473,6 +542,9 @@ async fn dispatch(ctx: Arc<Ctx>, mut commands: mpsc::UnboundedReceiver<Command>)
             Command::Flow(destination) => {
                 tokio::spawn(relay::serve(ctx.clone(), destination));
             }
+            Command::Udp(destination) => {
+                tokio::spawn(udp::serve(ctx.clone(), destination));
+            }
             Command::Reload => ctx.reload(),
             Command::SetDecrypt(on) => ctx.set_decrypt(on),
             Command::Stop => break,
@@ -516,6 +588,7 @@ pub(crate) struct Ctx {
     decrypt: AtomicBool,
     bypass: Mutex<BypassTable>,
     pub slots: Slots,
+    pub udp_idle: Duration,
     /// Held while a capture session that reached a limit is replaced.
     renewing: Mutex<()>,
     authority: Option<Authority>,
@@ -551,6 +624,7 @@ impl Ctx {
             decrypt: AtomicBool::new(decrypt),
             bypass: Mutex::new(bypass),
             slots,
+            udp_idle: parts.options.udp_idle,
             renewing: Mutex::new(()),
             authority: parts.authority,
             verifier: parts.options.verifier,

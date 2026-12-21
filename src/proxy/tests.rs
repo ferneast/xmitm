@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::thread;
@@ -25,8 +26,8 @@ use serde_json::Value;
 use super::flow::{Chunk, HostBuffer, ReadResult};
 use super::h2::Spawn;
 use super::tls::TlsStream;
-use super::host::{Close, Host, Level, WriteBuffer};
-use super::{Authority, Destination, Options, Proxy, Shared};
+use super::host::{Close, Datagram, Host, Level, WriteBuffer};
+use super::{Authority, Destination, Options, Proxy, Shared, UdpDestination};
 use crate::ca::LeafMinter;
 use crate::engine::{generate_ca, provider};
 use crate::tests::{app_client, new_ca, roots, AppOptions, Ca, CN, HOST};
@@ -39,11 +40,43 @@ const ORIGIN_CN: &str = "xmitm origin CA";
 struct Inner {
     shared: OnceLock<Weak<Shared>>,
     pipes: Mutex<HashMap<u64, UnixStream>>,
+    udp: Mutex<HashMap<u64, UdpEnds>>,
     closes: Mutex<Vec<(u64, Close)>>,
     calls: AtomicUsize,
     /// Read buffers lent to the proxy, and how many it handed back.
     lent: AtomicUsize,
     released: AtomicUsize,
+}
+
+/// The proxy's ends of a UDP flow: what the app sends, None once it closes its socket,
+/// and where what the proxy writes goes.
+struct UdpEnds {
+    sent: Arc<Mutex<Receiver<Option<Vec<Datagram>>>>>,
+    delivered: Sender<Vec<Datagram>>,
+}
+
+/// The app's ends of a UDP flow.
+struct UdpApp {
+    send: Sender<Option<Vec<Datagram>>>,
+    received: Receiver<Vec<Datagram>>,
+}
+
+impl UdpApp {
+    fn send(&self, datagrams: Vec<Datagram>) {
+        self.send.send(Some(datagrams)).unwrap();
+    }
+
+    fn receive(&self) -> Vec<Datagram> {
+        self.received.recv_timeout(Duration::from_secs(20)).expect("datagrams delivered")
+    }
+
+    fn close(&self) {
+        let _ = self.send.send(None);
+    }
+}
+
+fn datagram(data: &[u8], host: &str, port: u16) -> Datagram {
+    Datagram { data: data.to_vec(), host: host.into(), port }
 }
 
 /// A lent read buffer: the bytes, and the host that counts its release.
@@ -116,9 +149,41 @@ impl Host for FakeHost {
         });
     }
 
+    fn read_datagrams(&self, flow: u64) {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        let inner = self.0.clone();
+        let sent = inner.udp.lock().unwrap().get(&flow).map(|ends| ends.sent.clone());
+        thread::spawn(move || {
+            let result = match sent {
+                None => Err(-1),
+                Some(sent) => Ok(sent.lock().unwrap().recv().ok().flatten()),
+            };
+            if let Some(shared) = inner.shared() {
+                shared.udp_read_done(flow, result);
+            }
+        });
+    }
+
+    fn write_datagrams(&self, flow: u64, datagrams: &[Datagram]) {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        let inner = self.0.clone();
+        let delivered = inner.udp.lock().unwrap().get(&flow).map(|ends| ends.delivered.clone());
+        let datagrams = datagrams.to_vec();
+        thread::spawn(move || {
+            let status = match delivered.map(|d| d.send(datagrams)) {
+                Some(Ok(())) => 0,
+                _ => -32,
+            };
+            if let Some(shared) = inner.shared() {
+                shared.write_done(flow, status);
+            }
+        });
+    }
+
     fn close(&self, flow: u64, how: Close) {
         self.0.calls.fetch_add(1, Ordering::SeqCst);
         self.0.closes.lock().unwrap().push((flow, how));
+        self.0.udp.lock().unwrap().remove(&flow);
         match how {
             Close::Write => {
                 if let Some(pipe) = self.0.pipe(flow) {
@@ -158,6 +223,7 @@ struct Setup {
     /// decrypted connection may be closed for a new one.
     slot_wait: Option<Duration>,
     min_idle: Option<Duration>,
+    udp_idle: Option<Duration>,
 }
 
 impl Harness {
@@ -186,6 +252,7 @@ impl Harness {
             heap: Arc::new(|| 0),
             slot_wait: setup.slot_wait.unwrap_or(defaults.slot_wait),
             min_idle: setup.min_idle.unwrap_or(defaults.min_idle),
+            udp_idle: setup.udp_idle.unwrap_or(defaults.udp_idle),
         };
         let proxy = Proxy::start(
             Box::new(host.clone()),
@@ -213,6 +280,25 @@ impl Harness {
         });
         app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         app
+    }
+
+    /// A new UDP flow; returns the app's ends.
+    fn open_udp(&self, host: Option<&str>) -> UdpApp {
+        self.open_udp_on(host, None)
+    }
+
+    fn open_udp_on(&self, host: Option<&str>, interface: Option<&str>) -> UdpApp {
+        let id = self.next_flow.fetch_add(1, Ordering::SeqCst);
+        let (send, sent) = mpsc::channel();
+        let (delivered, received) = mpsc::channel();
+        self.host.0.udp.lock().unwrap().insert(id, UdpEnds { sent: Arc::new(Mutex::new(sent)), delivered });
+        self.proxy.new_udp_flow(UdpDestination {
+            id,
+            host: host.map(str::to_string),
+            app: "test.app".into(),
+            interface: interface.map(str::to_string),
+        });
+        UdpApp { send, received }
     }
 
     fn closes(&self) -> Vec<(u64, Close)> {
@@ -325,6 +411,27 @@ fn silent_server() -> u16 {
         }
     });
     port
+}
+
+/// Sends every datagram back to where it came from, on both address families.
+fn udp_echo_server() -> u16 {
+    let socket = UdpSocket::bind("[::]:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut buffer = vec![0u8; 65_535];
+        while let Ok((length, from)) = socket.recv_from(&mut buffer) {
+            let _ = socket.send_to(&buffer[..length], from);
+        }
+    });
+    port
+}
+
+/// A client Initial of `version`, with `first` as its first byte, padded to 1200 bytes.
+fn quic_initial(first: u8, version: u32) -> Vec<u8> {
+    let mut packet = vec![first];
+    packet.extend_from_slice(&version.to_be_bytes());
+    packet.resize(1200, 0);
+    packet
 }
 
 fn refused_port() -> u16 {
@@ -827,11 +934,13 @@ fn a_server_that_requires_a_client_certificate_is_bypassed() {
     let _ = https_request(harness.open(None, port), &origin_ca_copy(&upstream), b"second");
     wait_until(|| harness.stats().passed_client_certificate == 1);
     let records = records(&harness.capture_directory());
-    // The request the server never answered, and one record for the host.
+    // One record for the host, and the request the server never answered, if it was read:
+    // the server's alert can come before it.
     let connections: Vec<&Value> = records.iter().filter(|r| r["method"] == "CONNECT").collect();
     assert_eq!(connections.len(), 1, "{records:?}");
     assert_eq!(connections[0]["flags"], serde_json::json!(["clientCertificateRequired"]));
-    assert!(records.iter().any(|r| r["id"] == "1-0" && r["flags"] == serde_json::json!(["incomplete"])), "{records:?}");
+    let requests: Vec<&Value> = records.iter().filter(|r| r["method"] != "CONNECT").collect();
+    assert!(requests.iter().all(|r| r["id"] == "1-0" && r["flags"] == serde_json::json!(["incomplete"])), "{records:?}");
 }
 
 #[test]
@@ -1687,4 +1796,214 @@ fn an_idle_http2_connection_is_sent_goaway_for_one_waiting_for_its_slot() {
     });
     let stats = harness.stats();
     assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
+}
+
+
+// MARK: - UDP
+
+#[test]
+fn recognizes_quic_initials_of_versions_1_and_2() {
+    use super::udp::is_quic_initial;
+    assert!(is_quic_initial(&quic_initial(0xc3, 1)), "v1 Initial");
+    assert!(is_quic_initial(&quic_initial(0xd3, 0x6b33_43cf)), "v2 Initial");
+    assert!(!is_quic_initial(&quic_initial(0xd3, 1)), "a v1 0-RTT packet");
+    assert!(!is_quic_initial(&quic_initial(0xc3, 0x6b33_43cf)), "a v2 Retry");
+    assert!(!is_quic_initial(&quic_initial(0xc3, 0)), "version negotiation");
+    assert!(!is_quic_initial(&quic_initial(0x43, 1)), "a short header");
+    assert!(!is_quic_initial(&quic_initial(0xc3, 1)[..1199]), "not padded as a client's");
+    let mut query = vec![0xab, 0xcd, 0x01, 0x00, 0x00, 0x01];
+    query.resize(1200, 0);
+    assert!(!is_quic_initial(&query), "a DNS query");
+}
+
+#[test]
+fn udp_is_echoed_and_recorded_once_per_far_end() {
+    let ca = new_ca();
+    let port = udp_echo_server();
+    let harness = Harness::start("udp-echo", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    for round in 0..2u8 {
+        let app = harness.open_udp(None);
+        app.send(vec![datagram(&[1, 2, 3, round], "127.0.0.1", port)]);
+        assert_eq!(app.receive(), vec![datagram(&[1, 2, 3, round], "127.0.0.1", port)]);
+        app.close();
+    }
+    wait_until(|| harness.closes().len() == 2);
+    assert_eq!(harness.closes().iter().map(|c| c.1).collect::<Vec<_>>(), vec![Close::Normal, Close::Normal]);
+    let stats = harness.stats();
+    assert_eq!((stats.udp_total, stats.udp_active, stats.active_flows), (2, 0, 0));
+    assert_eq!((stats.datagrams_up, stats.datagrams_down, stats.bytes_up, stats.bytes_down), (2, 2, 8, 8));
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["url"], format!("udp://127.0.0.1:{port}"));
+    assert_eq!(records[0]["protocol"], "udp");
+    assert_eq!(records[0]["flags"], serde_json::json!(["udp"]));
+    assert_eq!((records[0]["requestBodyBytes"].as_u64(), records[0]["responseBodyBytes"].as_u64()), (Some(4), Some(4)));
+}
+
+#[test]
+fn one_flow_reaches_several_far_ends_by_address_and_by_name() {
+    let ca = new_ca();
+    let (a, b) = (udp_echo_server(), udp_echo_server());
+    let harness = Harness::start("udp-several", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    let app = harness.open_udp(None);
+    app.send(vec![datagram(b"four", "127.0.0.1", a), datagram(b"six", "::1", b)]);
+    let mut received = app.receive();
+    if received.len() < 2 {
+        received.extend(app.receive());
+    }
+    received.sort_by_key(|d| d.port == b);
+    assert_eq!(received, vec![datagram(b"four", "127.0.0.1", a), datagram(b"six", "::1", b)]);
+    app.send(vec![datagram(b"named", "localhost", a)]);
+    assert_eq!(app.receive(), vec![datagram(b"named", "localhost", a)], "a reply comes from the name it was sent to");
+    app.close();
+    wait_until(|| harness.stats().udp_active == 0);
+    let mut urls: Vec<String> =
+        records(&harness.capture_directory()).iter().map(|r| r["url"].as_str().unwrap().to_string()).collect();
+    urls.sort();
+    let mut expected = vec![format!("udp://127.0.0.1:{a}"), format!("udp://[::1]:{b}"), format!("udp://localhost:{a}")];
+    expected.sort();
+    assert_eq!(urls, expected);
+}
+
+#[test]
+fn quic_is_closed_while_decrypting_and_recorded_once_per_host() {
+    let ca = new_ca();
+    let port = udp_echo_server();
+    let harness = Harness::start("udp-quic", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    for initial in [quic_initial(0xc3, 1), quic_initial(0xd3, 0x6b33_43cf)] {
+        let app = harness.open_udp(Some("h3.test"));
+        app.send(vec![datagram(&initial, "127.0.0.1", port)]);
+        assert!(app.received.recv_timeout(Duration::from_secs(20)).is_err(), "closed, nothing delivered");
+    }
+    assert_eq!(harness.closes().iter().map(|c| c.1).collect::<Vec<_>>(), vec![Close::Error, Close::Error]);
+    assert_eq!((harness.stats().quic_closed, harness.stats().datagrams_up), (2, 0));
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["url"], format!("udp://h3.test:{port}"));
+    assert_eq!(records[0]["flags"], serde_json::json!(["quic"]));
+}
+
+#[test]
+fn quic_is_forwarded_while_not_decrypting() {
+    let port = udp_echo_server();
+    let harness = Harness::start("udp-quic-off", Setup::default());
+    let app = harness.open_udp(None);
+    let initial = quic_initial(0xc3, 1);
+    app.send(vec![datagram(&initial, "127.0.0.1", port)]);
+    assert_eq!(app.receive(), vec![datagram(&initial, "127.0.0.1", port)]);
+    app.close();
+    wait_until(|| harness.stats().udp_active == 0);
+    assert_eq!(harness.stats().quic_closed, 0);
+}
+
+#[test]
+fn an_idle_udp_flow_is_closed() {
+    let port = udp_echo_server();
+    let harness =
+        Harness::start("udp-idle", Setup { udp_idle: Some(Duration::from_millis(300)), ..Setup::default() });
+    let app = harness.open_udp(None);
+    app.send(vec![datagram(b"x", "127.0.0.1", port)]);
+    app.receive();
+    let started = Instant::now();
+    assert_eq!(harness.wait_for_closes(1), vec![(1, Close::Normal)]);
+    assert!(started.elapsed() >= Duration::from_millis(200), "{:?}", started.elapsed());
+    assert_eq!(harness.stats().udp_active, 0);
+}
+
+#[test]
+fn datagrams_to_the_unspecified_address_go_to_the_flow_name() {
+    // A socket connected to a name sends to 0.0.0.0 with the port kept, the name being the
+    // flow's: replies come back from where the app sent, records show the name.
+    let ca = new_ca();
+    let port = udp_echo_server();
+    let harness = Harness::start("udp-unspecified", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    let app = harness.open_udp(Some("localhost"));
+    app.send(vec![datagram(b"connected", "0.0.0.0", port)]);
+    assert_eq!(app.receive(), vec![datagram(b"connected", "0.0.0.0", port)]);
+    app.close();
+    wait_until(|| harness.stats().udp_active == 0);
+    let urls: Vec<String> =
+        records(&harness.capture_directory()).iter().map(|r| r["url"].as_str().unwrap().to_string()).collect();
+    assert_eq!(urls, vec![format!("udp://localhost:{port}")]);
+}
+
+#[test]
+fn a_link_local_address_without_a_zone_is_reached_through_the_flow_interface() {
+    // NE hands over fe80::1 without its zone; macOS gives the loopback interface fe80::1%lo0.
+    let port = udp_echo_server();
+    let harness = Harness::start("udp-link-local", Setup::default());
+    let app = harness.open_udp_on(None, Some("lo0"));
+    app.send(vec![datagram(b"router", "fe80::1", port)]);
+    assert_eq!(app.receive(), vec![datagram(b"router", "fe80::1", port)], "the reply carries the address as the app gave it");
+    app.close();
+    wait_until(|| harness.stats().udp_active == 0);
+    assert_eq!(harness.stats().datagrams_dropped, 0);
+}
+
+/// A query for `name` (already in wire form), type A, class IN, recursion desired.
+fn dns_query(id: u16, name: &[u8]) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(name);
+    query.extend_from_slice(&[0, 1, 0, 1]);
+    query
+}
+
+#[test]
+fn queries_to_a_resolver_address_are_answered_by_the_system_resolver() {
+    // Nothing listens at the resolver address: the answer can only come from the proxy.
+    let harness =
+        Harness::start("udp-dns", Setup { config: serde_json::json!({"dnsServers": ["198.18.0.53"]}), ..Setup::default() });
+    let app = harness.open_udp(Some("198.18.0.53"));
+    app.send(vec![datagram(&dns_query(0x4242, b"\x09localhost\x00"), "198.18.0.53", 53)]);
+    let replies = app.receive();
+    assert_eq!(replies.len(), 1);
+    let reply = &replies[0];
+    assert_eq!((reply.host.as_str(), reply.port), ("198.18.0.53", 53), "from the address the app asked");
+    assert_eq!(&reply.data[..4], &[0x42, 0x42, 0x81, 0x80], "same id, a reply, no error");
+    assert!(u16::from_be_bytes([reply.data[6], reply.data[7]]) >= 1, "with an answer");
+    assert!(reply.data.ends_with(&[127, 0, 0, 1]), "localhost is 127.0.0.1");
+    // The same port elsewhere is forwarded as before.
+    let port = udp_echo_server();
+    let other = harness.open_udp(None);
+    other.send(vec![datagram(b"not dns", "127.0.0.1", port)]);
+    assert_eq!(other.receive(), vec![datagram(b"not dns", "127.0.0.1", port)]);
+    app.close();
+    other.close();
+    wait_until(|| harness.stats().udp_active == 0);
+    let stats = harness.stats();
+    assert_eq!((stats.dns_queries, stats.dns_failures, stats.datagrams_up), (1, 0, 1));
+}
+
+#[test]
+fn datagrams_beyond_the_budget_are_dropped_and_reading_goes_on() {
+    let port = udp_echo_server();
+    let harness =
+        Harness::start("udp-budget", Setup { config: serde_json::json!({ "forwardInFlightKiB": 2 }), ..Setup::default() });
+    let app = harness.open_udp(None);
+    let batch: Vec<Datagram> = (0..8u8).map(|i| datagram(&vec![i; 600], "127.0.0.1", port)).collect();
+    app.send(batch);
+    let mut echoed = app.receive();
+    while let Ok(more) = app.received.recv_timeout(Duration::from_millis(300)) {
+        echoed.extend(more);
+    }
+    assert_eq!(echoed.len(), 3, "as many as fit in 2 KiB");
+    assert_eq!(harness.stats().datagrams_dropped, 5);
+    app.send(vec![datagram(b"after", "127.0.0.1", port)]);
+    assert_eq!(app.receive(), vec![datagram(b"after", "127.0.0.1", port)]);
+    app.close();
+    wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
+}
+
+#[test]
+fn stop_closes_udp_flows() {
+    let port = udp_echo_server();
+    let harness = Harness::start("udp-stop", Setup::default());
+    let app = harness.open_udp(None);
+    app.send(vec![datagram(b"x", "127.0.0.1", port)]);
+    app.receive();
+    let connection = &harness.proxy.connections()[0];
+    assert_eq!((connection.kind, connection.host.as_str(), connection.port), (super::flow::Kind::Udp, "127.0.0.1", port));
+    harness.proxy.stop();
+    assert_eq!(harness.closes(), vec![(1, Close::Error)]);
 }
