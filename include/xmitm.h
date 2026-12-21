@@ -147,6 +147,9 @@ typedef struct {
     // those answered SERVFAIL because it failed or took too long.
     uint64_t dns_queries;
     uint64_t dns_failures;
+    // Of the evictions, HTTP/2 connections cut because the app did not end them within
+    // half a second of GOAWAY, as an app the system suspended in the background does not.
+    uint64_t evictions_cut;
     uint8_t has_memory;
     uint8_t has_available;
     uint8_t decrypting; // decryption is allowed and the CA made an engine

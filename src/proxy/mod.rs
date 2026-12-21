@@ -91,10 +91,12 @@ pub struct Stats {
     pub plain_http: u64,
     pub not_http: u64,
     pub server_first: u64,
-    /// Connections that waited for a decrypt slot, and decrypted connections asked to
-    /// close for one.
+    /// Connections that waited for a decrypt slot, and idle decrypted connections closed
+    /// for one.
     pub slot_waits: u64,
     pub evictions: u64,
+    /// Of those, HTTP/2 connections cut because the app did not end them after GOAWAY.
+    pub evictions_cut: u64,
     pub decrypt_failures: u64,
     /// Hosts added to the bypass table.
     pub bypassed_hosts: u64,

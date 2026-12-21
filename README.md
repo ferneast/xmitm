@@ -63,8 +63,10 @@ datagrams, each with its far end. Everything else happens in the library:
   seconds, and meanwhile the decrypted connection quiet longest (at least five seconds)
   that has finished an exchange and has no other in progress (on HTTP/2, a stream the
   client reset or the server failed counts as finished) is closed the way a server
-  closes an idle keep-alive connection: close_notify on HTTP/1.1, GOAWAY on HTTP/2. A
-  connection opened ahead of its first request is never closed this way. A connection
+  closes an idle keep-alive connection: close_notify on HTTP/1.1, GOAWAY on HTTP/2. An
+  HTTP/2 connection the app has not ended half a second after GOAWAY, as an app the
+  system suspended in the background does not, is cut. A connection opened ahead of
+  its first request is never closed this way. A connection
   still without a slot is passed through, and logged and recorded as such.
 - **Zero-copy in both directions.** A read buffer can be lent to the proxy and is
   released through a callback when the proxy is done with it; a written buffer stays

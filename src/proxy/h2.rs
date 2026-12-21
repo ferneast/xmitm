@@ -39,6 +39,11 @@ const HEADER_LIST: u32 = 16 * 1024;
 const WIND_DOWN: Duration = Duration::from_secs(2);
 /// How often a held upstream read checks again, as the relays' waits do.
 const PAUSE: Duration = Duration::from_millis(20);
+/// How long an idle connection asked to close for a waiting one has to end after
+/// GOAWAY. hyper ends it once the app answers the PING sent with the GOAWAY, which an
+/// app the system suspended in the background does not do; the connection is then cut.
+/// Well under the wait for a slot, so that the waiting connection still gets this one.
+const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 /// How one HTTP/2 connection went.
 pub struct Totals {
@@ -134,9 +139,14 @@ async fn run(
             .serve_connection(app, service),
     );
     let mut client = Box::pin(client);
+    // Set once the connection is asked to close while idle: when it is to be cut.
+    let mut closing: Option<Pin<Box<Sleep>>> = None;
     loop {
         tokio::select! {
             served = &mut server => {
+                if closing.is_some() {
+                    ctx.shared.stats().evictions += 1;
+                }
                 // The service goes with the server, and with it the last handle on the
                 // upstream connection, which then ends once its streams have.
                 drop(server);
@@ -145,24 +155,50 @@ async fn run(
                 return ended(("app", served), ("upstream", driven));
             }
             driven = &mut client => {
+                if closing.is_some() {
+                    ctx.shared.stats().evictions += 1;
+                }
                 // The server is gone: tell the app, and let its streams finish.
                 server.as_mut().graceful_shutdown();
                 let served = tokio::time::timeout(WIND_DOWN, server).await;
                 return ended(("upstream", driven), ("app", served));
             }
-            () = slots::asked(exchanges.evictable.as_deref()) => {
+            () = slots::asked(exchanges.evictable.as_deref()), if closing.is_none() => {
                 // GOAWAY: the app opens no new stream here, and the server ends once
                 // the streams it has are done.
                 if exchanges.is_idle() {
-                    ctx.shared.stats().evictions += 1;
-                    ctx.log(crate::proxy::host::Level::Debug, &format!("decrypt #{} closed while idle, for a new connection", flow.id));
+                    let message = format!("decrypt #{} closing while idle, for a new connection", flow.id);
+                    ctx.log(crate::proxy::host::Level::Debug, &message);
                     server.as_mut().graceful_shutdown();
+                    closing = Some(Box::pin(tokio::time::sleep(CLOSE_GRACE)));
                 } else if let Some(evictable) = exchanges.evictable.as_ref() {
                     evictable.set_idle(false);
                     evictable.decline();
                 }
             }
+            () = due(&mut closing) => {
+                if exchanges.is_idle() {
+                    let mut stats = ctx.shared.stats();
+                    stats.evictions += 1;
+                    stats.evictions_cut += 1;
+                    drop(stats);
+                    let message = format!("decrypt #{} cut: the app did not end it after GOAWAY", flow.id);
+                    ctx.log(crate::proxy::host::Level::Debug, &message);
+                    return (true, String::new());
+                }
+                // A stream the app opened before the GOAWAY reached it: look again once
+                // that may have ended.
+                closing = Some(Box::pin(tokio::time::sleep(CLOSE_GRACE)));
+            }
         }
+    }
+}
+
+/// Ends when `closing` is due; never while it is None.
+async fn due(closing: &mut Option<Pin<Box<Sleep>>>) {
+    match closing.as_mut() {
+        Some(sleep) => sleep.as_mut().await,
+        None => std::future::pending().await,
     }
 }
 

@@ -7,7 +7,7 @@ use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
@@ -1798,6 +1798,95 @@ fn an_idle_http2_connection_is_sent_goaway_for_one_waiting_for_its_slot() {
     });
     let stats = harness.stats();
     assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
+    assert_eq!(stats.evictions_cut, 0, "the app ended its connection after GOAWAY");
+}
+
+#[test]
+fn an_idle_http2_connection_whose_app_is_suspended_is_cut_for_one_waiting_for_its_slot() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-suspended",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            min_idle: Some(Duration::ZERO),
+            ..Setup::default()
+        },
+    );
+    let first = harness.open(None, port);
+    runtime.block_on(async {
+        first.set_nonblocking(true).unwrap();
+        let suspended = Arc::new(AtomicBool::new(false));
+        let first = Suspendable { io: tokio::net::UnixStream::from_std(first).unwrap(), suspended: suspended.clone() };
+        let io = TlsStream::new(first, app_client(&ca, &AppOptions::default()), Vec::new(), Vec::new());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+        let held = tokio::spawn(connection);
+        let body = pattern(1024, 3);
+        let request = Request::builder().method("POST").uri(format!("https://{HOST}/upload/0")).body(Fixed::new(body.clone(), None)).unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let (data, _) = collect(response.into_body()).await.unwrap();
+        assert_eq!(String::from_utf8(data).unwrap(), answer_for(&body));
+        suspended.store(true, Ordering::Release);
+
+        let second = harness.open(None, port);
+        let started = Instant::now();
+        let waiting = h2_app(second, app_client(&ca, &AppOptions::default()), vec![pattern(2048, 4)]);
+        tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "the waiting connection got the slot within its wait");
+        drop((held, sender));
+    });
+    let stats = harness.stats();
+    let counts = (stats.decrypted, stats.evictions, stats.evictions_cut, stats.slot_waits, stats.passed_busy);
+    assert_eq!(counts, (2, 1, 1, 1, 0));
+    assert_eq!(stats.decrypt_failures, 0, "a connection cut while idle has not failed");
+}
+
+/// An app's socket that stops reading and writing once suspended, as an app the system
+/// suspended in the background does, while staying open.
+struct Suspendable<T> {
+    io: T,
+    suspended: Arc<AtomicBool>,
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Suspendable<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.suspended.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Suspendable<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if self.suspended.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.suspended.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.suspended.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 #[test]
@@ -1859,6 +1948,7 @@ fn an_http2_connection_whose_app_reset_its_stream_is_idle_and_gives_its_slot_up(
     });
     let stats = harness.stats();
     assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
+    assert_eq!(stats.evictions_cut, 0, "the app ended its connection after GOAWAY");
 }
 
 
