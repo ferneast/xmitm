@@ -857,7 +857,7 @@ fn the_c_interface_starts_serves_and_stops_a_proxy() {
     let mut snapshot = XmitmSnapshot::default();
     unsafe { xmitm_proxy_snapshot(proxy, &mut snapshot) };
     assert_eq!((snapshot.flows_total, snapshot.flows_active, snapshot.upstream_failures), (1, 0, 1));
-    assert_eq!(snapshot.decrypting, 0, "no decrypt list, no engine");
+    assert_eq!(snapshot.decrypting, 1, "every host is decrypted unless the config says otherwise");
     assert_eq!(snapshot.has_memory, 1);
     assert!(snapshot.kernel_peak >= snapshot.footprint && snapshot.footprint > 0);
     let mut info: [std::mem::MaybeUninit<XmitmConnectionInfo>; 4] = unsafe { std::mem::zeroed() };
@@ -935,17 +935,19 @@ fn the_header_matches_the_rust_side() {
     };
     let snapshot = fields("XmitmSnapshot");
     let u64s = snapshot.iter().take_while(|(t, _)| t == "uint64_t").count();
-    assert_eq!(u64s, 37);
+    assert_eq!(u64s, 44);
     assert!(snapshot[u64s..].iter().all(|(t, _)| t == "uint8_t"));
-    assert_eq!(snapshot.len(), 42);
-    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 37 * 8 + 8);
+    assert_eq!(snapshot.len(), 49);
+    assert_eq!(std::mem::size_of::<XmitmSnapshot>(), 44 * 8 + 8);
     assert_eq!(snapshot[0].1, "footprint");
     assert_eq!(snapshot[27].1, "certificates");
     assert_eq!(snapshot[36].1, "capture_sessions");
-    assert_eq!(snapshot[41].1, "failed");
+    assert_eq!(snapshot[43].1, "bypass_table");
+    assert_eq!(snapshot[48].1, "failed");
     assert_eq!(std::mem::offset_of!(XmitmSnapshot, certificates), 27 * 8);
     assert_eq!(std::mem::offset_of!(XmitmSnapshot, capture_sessions), 36 * 8);
-    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 37 * 8 + 4);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, bypass_table), 43 * 8);
+    assert_eq!(std::mem::offset_of!(XmitmSnapshot, failed), 44 * 8 + 4);
 
     let names: Vec<String> = fields("XmitmConnectionInfo").into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["flow", "up", "down", "age_milliseconds", "port", "kind", "host[96]"]);

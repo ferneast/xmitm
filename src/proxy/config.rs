@@ -1,7 +1,7 @@
-//! What the host's configuration (the profile's VendorConfig, as JSON) can set: the
-//! decrypt list until the app writes one, capture settings, memory limits for a host
-//! whose process is not limited the way an iOS extension is, and test knobs for
-//! measuring on a device.
+//! What the host's configuration (the profile's VendorConfig, as JSON) can set: whether
+//! to decrypt and which hosts, capture settings, memory limits for a host whose process
+//! is not limited the way an iOS extension is, and test knobs for measuring on a device;
+//! and what the rules file the app writes can change while the proxy runs.
 
 use serde_json::Value;
 
@@ -14,8 +14,9 @@ use crate::proxy::upstream::DEFAULT_SEND_BUFFER;
 /// uploads starting together waiting a few milliseconds each; two did as well as four
 /// (iPhone 16, iOS 27.3).
 pub const DEFAULT_WORKER_THREADS: usize = 2;
-/// Leaf certificates kept signed.
-pub const DEFAULT_LEAF_CERTIFICATES: usize = 16;
+/// Leaf certificates kept signed, about 1 KiB each. Decrypting every host an app opens
+/// meets more than 16 hosts in a minute of use.
+pub const DEFAULT_LEAF_CERTIFICATES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -32,8 +33,12 @@ pub struct Settings {
     pub send_buffer: usize,
     /// Runtime worker threads (`workerThreads`, 1 to 8).
     pub worker_threads: usize,
-    /// Hosts whose port 443 connections are decrypted (`decryptHosts`). Empty: decryption
-    /// is off.
+    /// Decrypt at all (`decrypt`, on by default). Off: every connection is forwarded
+    /// without its first bytes being read, as when the host has no CA.
+    pub decrypt: bool,
+    /// Hosts whose TLS connections are decrypted (`decryptHosts`), `*` (every host) by
+    /// default. Empty: decryption is off. For tests and hand-written profiles: the app's
+    /// own profile leaves it out.
     pub decrypt_hosts: Vec<String>,
     /// Decrypted connections whose server speaks HTTP/2 are relayed as HTTP/2 (`http2`, on
     /// by default). Off: the app is offered HTTP/1.1 only.
@@ -58,7 +63,8 @@ impl Default for Settings {
             leaf_certificates: DEFAULT_LEAF_CERTIFICATES,
             send_buffer: DEFAULT_SEND_BUFFER,
             worker_threads: DEFAULT_WORKER_THREADS,
-            decrypt_hosts: Vec::new(),
+            decrypt: true,
+            decrypt_hosts: vec!["*".to_string()],
             http2: true,
             capture: Capture::HeadsAndBodies,
             capture_limits: Limits::default(),
@@ -92,7 +98,10 @@ impl Settings {
         if let Some(threads) = positive("workerThreads") {
             settings.worker_threads = (threads as usize).min(8);
         }
-        settings.decrypt_hosts = strings(map.get("decryptHosts"));
+        settings.decrypt = map.get("decrypt").and_then(Value::as_bool).unwrap_or(true);
+        if let Some(hosts) = map.get("decryptHosts") {
+            settings.decrypt_hosts = strings(Some(hosts));
+        }
         settings.http2 = map.get("http2").and_then(Value::as_bool).unwrap_or(true);
         settings.capture = match map.get("capture").and_then(Value::as_str) {
             Some("none") => Capture::None,
@@ -120,10 +129,25 @@ impl Settings {
     }
 }
 
-/// The decrypt list from a rules file (`decryptHosts`), None when it has none.
-pub fn rules_hosts(json: &[u8]) -> Option<Vec<String>> {
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(json) else { return None };
-    map.get("decryptHosts").map(|v| strings(Some(v)))
+/// What the app's rules file (`rules.json`) sets. A file it cannot read, or one written
+/// by an earlier version with only `decryptHosts`, gives the defaults: decrypt every host
+/// but the ones the bypass table holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// `decrypt: false` forwards every connection, as `decrypt` in the configuration does.
+    pub forward_only: bool,
+    /// `bypassHosts`: hosts never decrypted, in the decrypt list's pattern syntax.
+    pub bypass_hosts: Vec<String>,
+}
+
+impl Rules {
+    pub fn parse(json: &[u8]) -> Rules {
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(json) else { return Rules::default() };
+        Rules {
+            forward_only: map.get("decrypt").and_then(Value::as_bool) == Some(false),
+            bypass_hosts: strings(map.get("bypassHosts")),
+        }
+    }
 }
 
 /// A property list number arrives as an integer or a float.
@@ -152,13 +176,34 @@ mod tests {
         assert_eq!(s.send_buffer, 256 * 1024);
         assert_eq!(s.decrypt_hosts, vec!["a.test", "*.b.test"]);
         assert_eq!(s.capture, Capture::Heads);
-        assert_eq!(s.capture_limits, Limits { seconds: 30, requests: 100, bytes: 5 << 20 });
+        assert_eq!(s.capture_limits, Limits { seconds: 30, requests: Limits::default().requests, bytes: 5 << 20 });
         assert_eq!(s.capture_notification.as_deref(), Some("x.capture"));
         assert_eq!(s.worker_threads, 8);
         assert!(!s.http2);
         assert!(Settings::default().http2);
         assert_eq!(s.memory_limit, None);
         assert_eq!(s.leaf_certificates, DEFAULT_LEAF_CERTIFICATES);
+        assert!(s.decrypt);
+    }
+
+    #[test]
+    fn decrypts_every_host_unless_told_otherwise() {
+        let s = Settings::default();
+        assert!(s.decrypt);
+        assert_eq!(s.decrypt_hosts, vec!["*"]);
+        let s = Settings::parse(br#"{"decrypt": false, "decryptHosts": []}"#);
+        assert!(!s.decrypt);
+        assert!(s.decrypt_hosts.is_empty());
+    }
+
+    #[test]
+    fn reads_the_rules_file() {
+        let rules = Rules::parse(br#"{"bypassHosts": ["bank.test", 1, "*.pay.test"], "decrypt": true}"#);
+        assert_eq!(rules, Rules { forward_only: false, bypass_hosts: vec!["bank.test".into(), "*.pay.test".into()] });
+        assert!(Rules::parse(br#"{"decrypt": false}"#).forward_only);
+        // An earlier version's file: its decrypt list no longer limits anything.
+        assert_eq!(Rules::parse(br#"{"decryptHosts": ["a.test"]}"#), Rules::default());
+        assert_eq!(Rules::parse(b"not json"), Rules::default());
     }
 
     #[test]

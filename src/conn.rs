@@ -18,10 +18,11 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use rustls::server::{Accepted, Acceptor};
+use rustls::sign::SingleCertAndKey;
 use rustls::{AlertDescription, ClientConnection, NamedGroup, ServerConnection};
 use rustls::pki_types::ServerName;
 
-use crate::engine::{Engine, Shared, ALPN_H2, ALPN_HTTP11, RELAYED_HTTP11, RELAYED_WITH_H2};
+use crate::engine::{Engine, Shared, ALPN_H2, ALPN_HTTP11, CERTIFICATE_REQUESTED, RELAYED_HTTP11, RELAYED_WITH_H2};
 use crate::http1::{Capture, Event, Http1};
 
 /// Each side's TLS buffer for outgoing data.
@@ -125,7 +126,13 @@ impl Hello {
 
     /// The same when the caller relays HTTP/2 too.
     pub fn interceptable_with(&self, h2: bool) -> bool {
-        self.server_name.is_some() && (!self.offers_alpn() || relayed(h2).iter().any(|p| self.offers(p)))
+        self.server_name.is_some() && self.offers_relayed(h2)
+    }
+
+    /// No ALPN list, or one with a protocol the engine relays (and h2 when the caller
+    /// relays HTTP/2).
+    pub fn offers_relayed(&self, h2: bool) -> bool {
+        !self.offers_alpn() || relayed(h2).iter().any(|p| self.offers(p))
     }
 
     /// The app's ALPN list cut down to what is relayed, in the app's order.
@@ -200,6 +207,9 @@ pub struct Conn {
     app_backlog: Vec<u8>,
     /// Offer h2 upstream; when the upstream takes it, hand the sessions over.
     relay_h2: bool,
+    /// What the app's certificate is signed for when its ClientHello names no server: the
+    /// address, or the host name, it connected to.
+    unnamed_target: Option<String>,
     /// The upstream chose h2: plaintext stays in the sessions for the caller.
     h2: bool,
     /// h2 only: bytes a side sent after its handshake, kept for the caller.
@@ -228,6 +238,8 @@ pub struct Conn {
     pub(crate) app_negotiated: Negotiated,
     pub(crate) upstream_negotiated: Negotiated,
     pub(crate) pinning: Pinning,
+    /// The upstream asked for a client certificate; the engine has none to send.
+    pub(crate) client_certificate_requested: bool,
     error: Option<Failure>,
     /// The event the caller last took; its bytes stay valid until the next take.
     pub(crate) current_event: Option<Event>,
@@ -244,6 +256,7 @@ impl Conn {
             raw_hello: Vec::new(),
             app_backlog: Vec::new(),
             relay_h2: false,
+            unnamed_target: None,
             h2: false,
             app_received: Vec::new(),
             upstream_received: Vec::new(),
@@ -267,6 +280,7 @@ impl Conn {
             app_negotiated: Negotiated::default(),
             upstream_negotiated: Negotiated::default(),
             pinning: Pinning::None,
+            client_certificate_requested: false,
             error: None,
             current_event: None,
         }
@@ -408,6 +422,22 @@ impl Conn {
         result.map_err(|f| self.fail(f))
     }
 
+    /// The same for a ClientHello that may name no server: `target`, the address or host
+    /// name the app connected to, is then what both sides are verified against, and the
+    /// app's certificate carries it, an IP address as an IP address SAN.
+    pub fn intercept_as(&mut self, capture: Capture, h2: bool, target: &str) -> Result<(), ErrorKind> {
+        let offered = self.hello.as_ref().is_some_and(|h| h.offers_relayed(h2));
+        if self.state != State::Decide || !offered || target.is_empty() {
+            return Err(ErrorKind::Usage);
+        }
+        if self.hello.as_ref().is_some_and(|h| h.server_name.is_none()) {
+            self.unnamed_target = Some(target.to_string());
+        }
+        self.relay_h2 = h2;
+        let result = self.start_upstream(capture);
+        result.map_err(|f| self.fail(f))
+    }
+
     /// The side the handshakes wait for, until they are done.
     pub fn awaiting(&self) -> Option<Side> {
         match self.state {
@@ -459,7 +489,7 @@ impl Conn {
 
     fn start_upstream(&mut self, capture: Capture) -> Result<(), Failure> {
         let hello = self.hello.clone().unwrap_or_default();
-        let name = hello.server_name.clone().unwrap_or_default();
+        let name = hello.server_name.clone().or_else(|| self.unnamed_target.clone()).unwrap_or_default();
         let name = ServerName::try_from(name).map_err(|e| Failure::new(ErrorKind::Usage, format!("server name: {e}")))?;
         let config = if hello.offers_post_quantum {
             self.shared.client_post_quantum.clone()
@@ -549,7 +579,12 @@ impl Conn {
             }
             Side::Upstream => {
                 let Some(upstream) = self.upstream.as_mut() else { return Ok(()) };
-                if let Err(e) = upstream.process_new_packets() {
+                CERTIFICATE_REQUESTED.with(|flag| flag.set(false));
+                let processed = upstream.process_new_packets();
+                if CERTIFICATE_REQUESTED.with(|flag| flag.take()) {
+                    self.client_certificate_requested = true;
+                }
+                if let Err(e) = processed {
                     let kind = match e {
                         rustls::Error::InvalidCertificate(_) if self.accepted.is_some() => {
                             ErrorKind::UpstreamCertificate
@@ -583,6 +618,17 @@ impl Conn {
             (true, false) => self.shared.server_h2.clone(),
             (false, true) => self.shared.server_http11_secp384r1.clone(),
             (false, false) => self.shared.server_http11.clone(),
+        };
+        let config = match self.unnamed_target.as_deref() {
+            Some(target) => {
+                let Some(key) = self.shared.minter.certified_key(target) else {
+                    return Err(Failure::new(ErrorKind::Internal, "no certificate for the address"));
+                };
+                let mut unnamed = (*config).clone();
+                unnamed.cert_resolver = Arc::new(SingleCertAndKey::from(key));
+                Arc::new(unnamed)
+            }
+            None => config,
         };
         match accepted.into_connection(config) {
             Ok(mut app) => {

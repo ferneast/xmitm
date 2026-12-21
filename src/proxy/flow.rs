@@ -205,6 +205,12 @@ impl Flow {
         read_flow(self.shared.clone(), self.id, pacer.reservation(), pacer.hold_time()).await
     }
 
+    /// The same read as a future the caller owns, to keep across a decision and finish
+    /// later: once the host was asked to read, dropping the read would lose its data.
+    pub fn start_read(&self, pacer: &ReadPacer) -> InFlightRead {
+        Box::pin(read_flow(self.shared.clone(), self.id, pacer.reservation(), pacer.hold_time()))
+    }
+
     /// Returns once the host has taken the data.
     pub async fn write(&self, data: Vec<u8>, held: Held) -> io::Result<()> {
         write_flow(self.shared.clone(), self.id, data, held).await
@@ -286,6 +292,9 @@ fn register(shared: &Shared, id: u64, store: impl FnOnce(&mut Slot)) -> io::Resu
 // MARK: - As a byte stream
 
 type Pending<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
+
+/// A flow read in flight ([`Flow::start_read`]).
+pub type InFlightRead = Pending<Option<(Chunk, Held)>>;
 
 /// A decrypting connection's flow as a byte stream, for a TLS session over it. Reads
 /// are budgeted as the relays' are and wait out the same memory gates; one write is in

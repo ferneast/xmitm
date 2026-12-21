@@ -1,12 +1,14 @@
 //! What every connection shares: the leaf minter and the prebuilt TLS configurations.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use rustls::client::danger::ServerCertVerifier;
-use rustls::client::{ClientSessionMemoryCache, Resumption};
+use rustls::client::{ClientSessionMemoryCache, ResolvesClientCert, Resumption};
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::server::NoServerSessionStorage;
-use rustls::{ClientConfig, NamedGroup, ServerConfig};
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, NamedGroup, ServerConfig, SignatureScheme};
 
 use crate::ca::{self, GeneratedCa, LeafMinter};
 
@@ -16,6 +18,28 @@ pub(crate) const ALPN_H2: &[u8] = b"h2";
 pub(crate) const RELAYED_HTTP11: &[&[u8]] = &[ALPN_HTTP11];
 /// The same when the caller relays HTTP/2 ([`crate::Conn::into_h2`]).
 pub(crate) const RELAYED_WITH_H2: &[&[u8]] = &[ALPN_H2, ALPN_HTTP11];
+
+thread_local! {
+    /// Set when an upstream asks for a client certificate while this thread processes its
+    /// handshake: a connection clears it before handing rustls the upstream's bytes and
+    /// reads it after. rustls tells the resolver nothing about the connection.
+    pub(crate) static CERTIFICATE_REQUESTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sends no client certificate, as `with_no_client_auth` does, and notes the request.
+#[derive(Debug)]
+struct NoClientCertificate;
+
+impl ResolvesClientCert for NoClientCertificate {
+    fn resolve(&self, _root_hint_subjects: &[&[u8]], _sigschemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        CERTIFICATE_REQUESTED.with(|flag| flag.set(true));
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        false
+    }
+}
 
 pub(crate) struct Shared {
     pub(crate) minter: Arc<LeafMinter>,
@@ -144,7 +168,7 @@ fn client_config(
         .map_err(|e| e.to_string())?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_client_cert_resolver(Arc::new(NoClientCertificate));
     config.resumption = Resumption::store(sessions);
     Ok(config)
 }

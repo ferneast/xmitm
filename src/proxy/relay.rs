@@ -1,8 +1,8 @@
-//! One connection from start to end: forwarded byte for byte, or decrypted through a
-//! [`Conn`].
+//! One connection from start to end: forwarded byte for byte, recorded as plain HTTP
+//! while it is forwarded, or decrypted through a [`Conn`].
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::AsyncWriteExt;
@@ -12,38 +12,59 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::conn::{Conn, ErrorKind, Hello, Negotiated, Pinning, Side, State};
 use crate::engine::Engine;
+use crate::http1::{Capture, Http1};
 use crate::proxy::budget::{Held, ReadPacer};
 use crate::proxy::capture::{key_exchange_name, Action, Assembler, CaptureSession, Flag};
 use crate::proxy::h2;
-use crate::proxy::flow::{Chunk, Flow, Kind};
+use crate::proxy::flow::{Chunk, Flow, InFlightRead, Kind};
 use crate::proxy::host::{Close, Level};
-use crate::proxy::policy::Decision;
+use crate::proxy::policy::{shows_pinning, BypassReason, Decision};
 use crate::proxy::slots::{self, Acquired, Evictable, Permit};
 use crate::proxy::upstream::{self, read_chunk};
 use crate::proxy::{Ctx, Destination};
 
 /// How long writers may go on delivering queued output after a failure.
 const DRAIN_AFTER_FAILURE: Duration = Duration::from_secs(2);
+/// How long the app may stay silent once the upstream is connected before the server is
+/// taken to speak first. An app that speaks first (TLS, HTTP) has sent its first bytes by
+/// then, usually before the upstream connected; one waiting for a greeting (SMTP, FTP,
+/// IMAP) never would.
+const FIRST_BYTES_WAIT: Duration = Duration::from_millis(300);
+/// The request line of plain HTTP starts with one of these and a space.
+const METHODS: &[&[u8]] = &[b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE "];
+
+/// What a connection is to, as the host described it.
+struct Target {
+    id: u64,
+    /// The host name the app connected to, or the address.
+    host: String,
+    port: u16,
+    /// The signing identifier of the app.
+    app: String,
+    started_at: SystemTime,
+}
 
 pub(crate) async fn serve(ctx: Arc<Ctx>, destination: Destination) {
     let flow = Flow::new(destination.id, ctx.shared.clone());
-    let id = destination.id;
-    let port = destination.port;
     let by_name = destination.host.is_some();
-    let target = destination.host.unwrap_or(destination.address);
-    ctx.log(Level::Debug, &format!("flow #{id} {target}:{port} byName={by_name} app={}", destination.app));
-    if let Some(engine) = ctx.decrypts(port) {
-        inspect(&ctx, &flow, &target, port, engine).await;
+    let target = Target {
+        id: destination.id,
+        host: destination.host.unwrap_or(destination.address),
+        port: destination.port,
+        app: destination.app,
+        started_at: SystemTime::now(),
+    };
+    ctx.log(Level::Debug, &format!("flow #{} {}:{} byName={by_name} app={}", target.id, target.host, target.port, target.app));
+    if let Some(engine) = ctx.decrypts() {
+        sniff(&ctx, &flow, &target, engine).await;
         return;
     }
-    let stream = match upstream::connect(&target, port, ctx.settings.send_buffer).await {
+    let stream = match upstream::connect(&target.host, target.port, ctx.settings.send_buffer).await {
         Ok(stream) => stream,
-        Err(e) => return upstream_failed(&ctx, &flow, port, &e),
+        Err(e) => return upstream_failed(&ctx, &flow, target.port, &e),
     };
-    flow.set_kind(Kind::Forward);
-    let graceful = forward(&ctx, &flow, stream).await;
-    flow.close(if graceful { Close::Normal } else { Close::Error });
-    ctx.log(Level::Debug, &format!("flow #{id} closed"));
+    let graceful = forward(&ctx, &flow, stream, Start::Fresh, None).await;
+    close(&ctx, &flow, graceful);
 }
 
 fn upstream_failed(ctx: &Ctx, flow: &Flow, port: u16, error: &io::Error) {
@@ -52,7 +73,246 @@ fn upstream_failed(ctx: &Ctx, flow: &Flow, port: u16, error: &io::Error) {
     flow.close(Close::Error);
 }
 
+fn close(ctx: &Ctx, flow: &Flow, graceful: bool) {
+    flow.close(if graceful { Close::Normal } else { Close::Error });
+    ctx.log(Level::Debug, &format!("flow #{} closed", flow.id));
+}
+
+// MARK: - Routing
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FirstBytes {
+    Tls,
+    Http,
+    Other,
+}
+
+/// None while `data` could still begin a request line.
+fn classify(data: &[u8]) -> Option<FirstBytes> {
+    if data.is_empty() {
+        return None;
+    }
+    if data[0] == 0x16 {
+        return Some(FirstBytes::Tls);
+    }
+    for line in METHODS {
+        if data.starts_with(line) {
+            return Some(FirstBytes::Http);
+        }
+        if line.starts_with(data) {
+            return None;
+        }
+    }
+    Some(FirstBytes::Other)
+}
+
+/// Reads the app's first bytes while the upstream connects, then routes the connection by
+/// them: a TLS ClientHello is decided on for decryption, an HTTP/1.x request line is
+/// recorded as plain HTTP, anything else is forwarded. A server that speaks first has the
+/// connection forwarded without waiting for the app.
+async fn sniff(ctx: &Arc<Ctx>, flow: &Flow, target: &Target, engine: Arc<Engine>) {
+    let id = flow.id;
+    let mut pacer = ReadPacer::new();
+    ctx.wait_for_headroom().await;
+    let mut first = flow.start_read(&pacer);
+    let connect = upstream::connect(&target.host, target.port, ctx.settings.send_buffer);
+    tokio::pin!(connect);
+    let mut read = None;
+    let stream = loop {
+        tokio::select! {
+            result = &mut first, if read.is_none() => {
+                if let Err(e) = &result {
+                    ctx.log(Level::Debug, &format!("flow #{id} first read failed: {e}"));
+                    return flow.close(Close::Error);
+                }
+                read = Some(result);
+            }
+            connected = &mut connect => match connected {
+                Ok(stream) => break stream,
+                Err(e) => return upstream_failed(ctx, flow, target.port, &e),
+            },
+        }
+    };
+    let read = match read {
+        Some(read) => read,
+        None => {
+            let waited = tokio::select! {
+                result = &mut first => Some(result),
+                () = tokio::time::sleep(FIRST_BYTES_WAIT) => None,
+                _ = stream.readable() => None,
+            };
+            match waited {
+                Some(read) => read,
+                None => return forward_unrecorded(ctx, flow, target, stream, Start::Pending(first), Flag::ServerFirst).await,
+            }
+        }
+    };
+    let (mut data, mut held) = match read {
+        Ok(Some(read)) => read,
+        Ok(None) => {
+            let graceful = forward(ctx, flow, stream, Start::Ended, None).await;
+            return close(ctx, flow, graceful);
+        }
+        Err(e) => {
+            ctx.log(Level::Debug, &format!("flow #{id} first read failed: {e}"));
+            return flow.close(Close::Error);
+        }
+    };
+    pacer.record(data.len());
+    ctx.record_app_read(id, data.len());
+    let mut ended = false;
+    let kind = loop {
+        if let Some(kind) = classify(&data) {
+            break kind;
+        }
+        // A request line cut short: read on, whatever arrives being part of it.
+        match flow.read(&pacer).await {
+            Ok(Some((more, _))) => {
+                pacer.record(more.len());
+                ctx.record_app_read(id, more.len());
+                let mut joined = data.to_vec();
+                joined.extend_from_slice(&more);
+                held = ctx.shared.budget.charge(joined.capacity());
+                data = Chunk::Owned(joined);
+            }
+            Ok(None) => {
+                ended = true;
+                break FirstBytes::Other;
+            }
+            Err(e) => {
+                ctx.log(Level::Debug, &format!("flow #{id} read failed: {e}"));
+                return flow.close(Close::Error);
+            }
+        }
+    };
+    match kind {
+        FirstBytes::Tls => tls(ctx, flow, target, stream, engine, data, held).await,
+        FirstBytes::Http => plain_http(ctx, flow, target, stream, Start::Data(data, held, ended)).await,
+        FirstBytes::Other => {
+            forward_unrecorded(ctx, flow, target, stream, Start::Data(data, held, ended), Flag::NotHttp).await
+        }
+    }
+}
+
+/// Forwards a connection the proxy can record nothing of, then writes a connection record
+/// with its bytes and duration, once per host, port and reason in a capture session.
+async fn forward_unrecorded(ctx: &Ctx, flow: &Flow, target: &Target, stream: TcpStream, start: Start, flag: Flag) {
+    let reason = if flag == Flag::ServerFirst {
+        ctx.shared.stats().server_first += 1;
+        "serverFirst"
+    } else {
+        ctx.shared.stats().not_http += 1;
+        "notHTTP"
+    };
+    ctx.log(Level::Debug, &format!("flow #{} {}:{} forwarded: {reason}", flow.id, target.host, target.port));
+    let graceful = forward(ctx, flow, stream, start, None).await;
+    if let Some(capture) = ctx.capture_for_record() {
+        if capture.note_once(&format!("{reason} {}:{}", target.host, target.port)) {
+            let (up, down) = ctx.shared.flows().get(&flow.id).map_or((0, 0), |slot| (slot.up, slot.down));
+            let mut assembler = assembler_for(target, &target.host, "tcp");
+            assembler.protocol = "tcp".into();
+            let mut record = assembler.connection_record(flag, target.started_at, SystemTime::now());
+            record.request_body_bytes = up;
+            record.response_body_bytes = down;
+            capture.offer(Action::Record(Box::new(record)));
+        }
+    }
+    close(ctx, flow, graceful);
+}
+
+async fn plain_http(ctx: &Ctx, flow: &Flow, target: &Target, stream: TcpStream, start: Start) {
+    ctx.shared.stats().plain_http += 1;
+    ctx.log(Level::Debug, &format!("flow #{} {}:{} plain HTTP", flow.id, target.host, target.port));
+    let observer = Observer::new(ctx, target);
+    let graceful = forward(ctx, flow, stream, start, observer.as_ref()).await;
+    if let Some(observer) = observer {
+        observer.finish();
+    }
+    close(ctx, flow, graceful);
+}
+
+fn assembler_for(target: &Target, name: &str, scheme: &'static str) -> Assembler {
+    let mut assembler = Assembler::new(target.id, name.to_string());
+    assembler.app = target.app.clone();
+    assembler.scheme = scheme;
+    assembler.port = target.port;
+    assembler
+}
+
+/// Records a plain HTTP connection while it is forwarded. Both directions feed one
+/// framer, so the two halves share it, under a lock held only while a chunk is parsed.
+struct Observer {
+    state: Mutex<Observed>,
+    capture: Arc<CaptureSession>,
+}
+
+struct Observed {
+    http: Http1,
+    assembler: Assembler,
+}
+
+impl Observer {
+    fn new(ctx: &Ctx, target: &Target) -> Option<Observer> {
+        if ctx.settings.capture == Capture::None {
+            return None;
+        }
+        let capture = ctx.capture_for_record()?;
+        let observed = Observed { http: Http1::new(ctx.settings.capture), assembler: assembler_for(target, &target.host, "http") };
+        Some(Observer { state: Mutex::new(observed), capture })
+    }
+
+    fn request(&self, data: &[u8]) {
+        let mut observed = self.lock();
+        observed.http.observe_request(data);
+        self.drain(&mut observed);
+    }
+
+    fn response(&self, data: &[u8]) {
+        let mut observed = self.lock();
+        observed.http.observe_response(data);
+        self.drain(&mut observed);
+    }
+
+    fn upstream_closed(&self) {
+        let mut observed = self.lock();
+        observed.http.upstream_closed();
+        self.drain(&mut observed);
+    }
+
+    /// The connection ended: every exchange still open is written as incomplete.
+    fn finish(&self) {
+        let mut observed = self.lock();
+        for action in observed.assembler.finish(SystemTime::now()) {
+            self.capture.offer(action);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Observed> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn drain(&self, observed: &mut Observed) {
+        let now = SystemTime::now();
+        while let Some(event) = observed.http.events.pop_front() {
+            observed.assembler.record(&self.capture, event, now);
+        }
+    }
+}
+
 // MARK: - Forwarding
+
+/// Where forwarding starts on the app's side.
+enum Start {
+    /// Nothing read yet.
+    Fresh,
+    /// Bytes read and counted already, followed by the app's end of stream when the flag
+    /// says so.
+    Data(Chunk, Held, bool),
+    /// The app closed before sending anything.
+    Ended,
+    /// A read the host was asked for already.
+    Pending(InFlightRead),
+}
 
 /// Copies both ways until both directions ended in order (true) or one failed.
 ///
@@ -61,10 +321,11 @@ fn upstream_failed(ctx: &Ctx, flow: &Flow, port: u16, error: &io::Error) {
 /// has taken it. App reads are the dangerous ones: one hands over up to 256 KiB, and
 /// sixteen concurrent uploads in the prototype went past the 15 MiB limit before
 /// anything per read could react (device run, 2026-12-18).
-async fn forward(ctx: &Ctx, flow: &Flow, stream: TcpStream) -> bool {
+async fn forward(ctx: &Ctx, flow: &Flow, stream: TcpStream, start: Start, observer: Option<&Observer>) -> bool {
+    flow.set_kind(Kind::Forward);
     let (reader, mut writer) = stream.into_split();
-    let upload = upload(ctx, flow, &mut writer);
-    let download = download(ctx, flow, &reader);
+    let upload = upload(ctx, flow, &mut writer, start, observer);
+    let download = download(ctx, flow, &reader, observer);
     tokio::pin!(upload, download);
     let (mut uploaded, mut downloaded) = (false, false);
     while !(uploaded && downloaded) {
@@ -87,69 +348,104 @@ async fn forward(ctx: &Ctx, flow: &Flow, stream: TcpStream) -> bool {
 }
 
 /// App to server.
-async fn upload(ctx: &Ctx, flow: &Flow, writer: &mut OwnedWriteHalf) -> io::Result<()> {
+async fn upload(
+    ctx: &Ctx,
+    flow: &Flow,
+    writer: &mut OwnedWriteHalf,
+    start: Start,
+    observer: Option<&Observer>,
+) -> io::Result<()> {
     let mut pacer = ReadPacer::new();
+    let mut start = Some(start);
+    let mut ended = false;
     loop {
-        ctx.wait_for_headroom().await;
-        let Some((data, held)) = flow.read(&pacer).await? else {
+        let read = match start.take() {
+            Some(Start::Data(data, held, then_end)) => {
+                ended = then_end;
+                Some((data, held))
+            }
+            Some(Start::Ended) => None,
+            Some(Start::Pending(read)) => counted(ctx, flow, &mut pacer, read.await?),
+            Some(Start::Fresh) | None if ended => None,
+            Some(Start::Fresh) | None => {
+                ctx.wait_for_headroom().await;
+                let read = flow.read(&pacer).await?;
+                counted(ctx, flow, &mut pacer, read)
+            }
+        };
+        let Some((data, held)) = read else {
             return writer.shutdown().await;
         };
-        pacer.record(data.len());
-        ctx.record_app_read(flow.id, data.len());
+        if let Some(observer) = observer {
+            observer.request(&data);
+        }
         writer.write_all(&data).await?;
         drop(held);
     }
 }
 
+fn counted(ctx: &Ctx, flow: &Flow, pacer: &mut ReadPacer, read: Option<(Chunk, Held)>) -> Option<(Chunk, Held)> {
+    if let Some((data, _)) = &read {
+        pacer.record(data.len());
+        ctx.record_app_read(flow.id, data.len());
+    }
+    read
+}
+
 /// Server to app. A receive is at most 32 KiB, so it is counted once in memory rather
 /// than reserved.
-async fn download(ctx: &Ctx, flow: &Flow, reader: &OwnedReadHalf) -> io::Result<()> {
+async fn download(ctx: &Ctx, flow: &Flow, reader: &OwnedReadHalf, observer: Option<&Observer>) -> io::Result<()> {
     loop {
         ctx.wait_for_headroom().await;
         let Some(data) = read_chunk(reader).await? else {
+            if let Some(observer) = observer {
+                observer.upstream_closed();
+            }
             flow.close_write();
             return Ok(());
         };
         let held = ctx.shared.budget.charge(data.capacity());
         ctx.record_server_read(flow.id, data.len());
+        if let Some(observer) = observer {
+            observer.response(&data);
+        }
         flow.write(data, held).await?;
     }
 }
 
-// MARK: - Port 443
+// MARK: - TLS
 
-/// Reads the whole ClientHello while the upstream connects, then decrypts the connection
-/// or forwards it with the bytes already read. The engine starts its upstream handshake
-/// only once the upstream has connected.
-async fn inspect(ctx: &Arc<Ctx>, flow: &Flow, target: &str, port: u16, engine: Arc<Engine>) {
+/// Reads the rest of the ClientHello, then decrypts the connection or forwards it with the
+/// bytes already read.
+async fn tls(
+    ctx: &Arc<Ctx>,
+    flow: &Flow,
+    target: &Target,
+    mut stream: TcpStream,
+    engine: Arc<Engine>,
+    first: Chunk,
+    held: Held,
+) {
     let id = flow.id;
-    let started_at = SystemTime::now();
     let mut conn = Conn::new(&engine);
-    // Whichever half fails first ends the other.
-    let opened = tokio::try_join!(
-        async { if read_hello(ctx, flow, &mut conn).await { Ok(()) } else { Err(None) } },
-        async { upstream::connect(target, port, ctx.settings.send_buffer).await.map_err(Some) },
-    );
-    let stream = match opened {
-        Ok(((), stream)) => stream,
-        Err(Some(e)) => return upstream_failed(ctx, flow, port, &e),
-        Err(None) => {
-            ctx.log(Level::Debug, &format!("flow #{id} closed before its hello was complete"));
-            flow.close(Close::Error);
-            return;
-        }
-    };
-
+    let _ = conn.feed(Side::App, &first);
+    drop((first, held));
+    if !read_hello(ctx, flow, &mut conn).await {
+        ctx.log(Level::Debug, &format!("flow #{id} closed before its hello was complete"));
+        flow.close(Close::Error);
+        return;
+    }
     if conn.state() == State::Decide {
         if let Some(hello) = conn.hello().cloned() {
-            let (decision, permit) = admit(ctx, &hello).await;
+            let (decision, permit) = admit(ctx, &hello, &target.host).await;
             if let Some(permit) = permit {
-                if conn.intercept_with(ctx.capture_mode(), ctx.settings.http2).is_ok() {
-                    decrypt(ctx, flow, conn, stream, hello.server_name.unwrap_or_default(), permit).await;
+                if conn.intercept_as(ctx.capture_mode(), ctx.settings.http2, &target.host).is_ok() {
+                    let name = hello.server_name.unwrap_or_else(|| target.host.clone());
+                    decrypt(ctx, flow, conn, stream, target, name, permit).await;
                     return;
                 }
             }
-            note_passthrough(ctx, id, &hello, decision, started_at);
+            note_passthrough(ctx, target, &hello, decision);
             let _ = conn.passthrough();
         }
     }
@@ -160,24 +456,21 @@ async fn inspect(ctx: &Arc<Ctx>, flow: &Flow, target: &str, port: u16, engine: A
         return;
     }
     ctx.shared.stats().passed_through += 1;
-    let mut stream = stream;
     let hello = take_all(&mut conn, Side::Upstream);
     if let Err(e) = stream.write_all(&hello).await {
         ctx.log(Level::Info, &format!("flow #{id} upstream send failed: {e}"));
         flow.close(Close::Error);
         return;
     }
-    flow.set_kind(Kind::Forward);
-    let graceful = forward(ctx, flow, stream).await;
-    flow.close(if graceful { Close::Normal } else { Close::Error });
-    ctx.log(Level::Debug, &format!("flow #{id} closed"));
+    let graceful = forward(ctx, flow, stream, Start::Fresh, None).await;
+    close(ctx, flow, graceful);
 }
 
 /// The decision, and for an `Intercept` the decrypt slot it holds. A connection that
 /// waited for its slot is checked for memory again, as other connections may have taken
 /// it meanwhile.
-async fn admit(ctx: &Ctx, hello: &Hello) -> (Decision, Option<Permit>) {
-    let decision = ctx.admit(hello);
+async fn admit(ctx: &Ctx, hello: &Hello, target: &str) -> (Decision, Option<Permit>) {
+    let decision = ctx.admit(hello, target);
     if decision != Decision::Intercept {
         return (decision, None);
     }
@@ -196,17 +489,20 @@ async fn admit(ctx: &Ctx, hello: &Hello) -> (Decision, Option<Permit>) {
     }
 }
 
-/// Counts and logs why a connection was passed through. A listed host's is logged at
-/// Info, and recorded in the capture session as a connection record; a host the app
-/// pinned only once per session, as all its connections are passed through.
-fn note_passthrough(ctx: &Ctx, id: u64, hello: &Hello, decision: Decision, started_at: SystemTime) {
-    let name = hello.server_name.as_deref().unwrap_or("-");
-    let listed = hello.server_name.as_deref().is_some_and(|n| ctx.is_listed(n));
-    let level = if listed { Level::Info } else { Level::Debug };
-    ctx.log(level, &format!("flow #{id} {name} passed through: {}", decision.name()));
-    if !listed {
-        return;
+fn bypass_flag(reason: BypassReason) -> Flag {
+    match reason {
+        BypassReason::Pinned => Flag::Pinned,
+        BypassReason::UpstreamUntrusted => Flag::UpstreamUntrusted,
+        BypassReason::ClientCertificateRequired => Flag::ClientCertificateRequired,
     }
+}
+
+/// Counts and logs why a connection was passed through, and records it in the capture
+/// session as a connection record, once per host and reason in a session.
+fn note_passthrough(ctx: &Ctx, target: &Target, hello: &Hello, decision: Decision) {
+    let name = hello.server_name.as_deref().unwrap_or(&target.host);
+    let level = if decision == Decision::NotListed { Level::Debug } else { Level::Info };
+    ctx.log(level, &format!("flow #{} {name} passed through: {}", target.id, decision.name()));
     let flag = {
         let mut stats = ctx.shared.stats();
         match decision {
@@ -222,9 +518,17 @@ fn note_passthrough(ctx: &Ctx, id: u64, hello: &Hello, decision: Decision, start
                 stats.passed_unsupported += 1;
                 Some(Flag::UnsupportedProtocol)
             }
-            Decision::Pinned => {
-                stats.passed_pinned += 1;
-                Some(Flag::Pinned)
+            Decision::Excluded => {
+                stats.passed_excluded += 1;
+                Some(Flag::Excluded)
+            }
+            Decision::Bypassed(reason) => {
+                match reason {
+                    BypassReason::Pinned => stats.passed_pinned += 1,
+                    BypassReason::UpstreamUntrusted => stats.passed_untrusted += 1,
+                    BypassReason::ClientCertificateRequired => stats.passed_client_certificate += 1,
+                }
+                Some(bypass_flag(reason))
             }
             Decision::SessionOver => {
                 stats.passed_session_over += 1;
@@ -233,16 +537,17 @@ fn note_passthrough(ctx: &Ctx, id: u64, hello: &Hello, decision: Decision, start
             Decision::NotListed | Decision::Intercept => None,
         }
     };
-    let (Some(flag), Some(capture)) = (flag, ctx.shared.capture()) else { return };
-    if !capture.is_active() || (flag == Flag::Pinned && !capture.note_once(&format!("pinned {name}"))) {
+    let Some(flag) = flag else { return };
+    let Some(capture) = ctx.capture_for_record() else { return };
+    if !capture.note_once(&format!("{} {name}", decision.name())) {
         return;
     }
-    let mut record = Assembler::new(id, name.to_string());
+    let mut record = assembler_for(target, name, "https");
     if flag == Flag::UnsupportedProtocol {
         let offered: Vec<String> = hello.alpn.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
         record.protocol = offered.join(",");
     }
-    capture.offer(Action::Record(Box::new(record.connection_record(flag, started_at, SystemTime::now()))));
+    capture.offer(Action::Record(Box::new(record.connection_record(flag, target.started_at, SystemTime::now()))));
 }
 
 /// False when the app closed, or its read failed, before the hello was complete.
@@ -293,6 +598,7 @@ struct Outcome {
     plaintext_up: u64,
     plaintext_down: u64,
     pinning: Pinning,
+    client_certificate_requested: bool,
     app: Negotiated,
     upstream: Negotiated,
     unparsed: bool,
@@ -314,6 +620,7 @@ impl Outcome {
             plaintext_up: conn.plaintext_up,
             plaintext_down: conn.plaintext_down,
             pinning: conn.pinning,
+            client_certificate_requested: conn.client_certificate_requested,
             app: conn.app_negotiated,
             upstream: conn.upstream_negotiated,
             unparsed: http.is_unparsed(),
@@ -332,7 +639,37 @@ impl Drop for DecryptSlot<'_> {
     }
 }
 
-async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream, server_name: String, permit: Permit) {
+/// Why decrypting the host failed in a way a retry would not fix, if it did.
+fn bypass_reason(outcome: &Outcome) -> Option<BypassReason> {
+    if shows_pinning(outcome.pinning) {
+        return Some(BypassReason::Pinned);
+    }
+    if outcome.error == ErrorKind::UpstreamCertificate {
+        return Some(BypassReason::UpstreamUntrusted);
+    }
+    // A TLS 1.3 server refuses the missing certificate after the client's handshake is
+    // done: with an alert, or by closing, often with a reset that loses the alert when
+    // the request is already on its way. So any failure before a response counts that is
+    // not the app's; a server that asks for a certificate it does not need, met by an app
+    // that resets its first request, would be taken for one that requires it.
+    let failed = !outcome.graceful || outcome.error != ErrorKind::None;
+    let apps_fault = matches!(outcome.error, ErrorKind::AppTls | ErrorKind::AppClosed);
+    if outcome.client_certificate_requested && outcome.responses == 0 && failed && !apps_fault {
+        return Some(BypassReason::ClientCertificateRequired);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decrypt(
+    ctx: &Arc<Ctx>,
+    flow: &Flow,
+    mut conn: Conn,
+    stream: TcpStream,
+    target: &Target,
+    server_name: String,
+    permit: Permit,
+) {
     let id = flow.id;
     flow.set_kind(Kind::Decrypt);
     {
@@ -341,9 +678,8 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
         stats.active_decrypts += 1;
     }
     let slot = DecryptSlot(ctx, permit);
-    let started_at = SystemTime::now();
     let capture = ctx.shared.capture();
-    let mut assembler = capture.as_ref().map(|_| Assembler::new(id, server_name.clone()));
+    let mut assembler = capture.as_ref().map(|_| assembler_for(target, &server_name, "https"));
     let (reader, mut writer) = stream.into_split();
     let outcome = if !handshake(ctx, flow, &mut conn, &reader, &mut writer).await {
         Outcome::of(&conn, false)
@@ -352,37 +688,33 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
         let registration = ctx.slots.register(id);
         let evictable = Some(registration.evictable.clone());
         if conn.is_h2() {
-            relay_h2(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable).await
+            relay_h2(ctx, flow, conn, &server_name, reader, writer, capture.clone(), assembler, evictable).await
         } else {
             relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable).await
         }
     };
 
-    let pinned = ctx.record_pinning(&server_name, outcome.pinning);
-    let flag = if pinned {
-        Some(Flag::Pinned)
-    } else if outcome.error == ErrorKind::UpstreamCertificate {
-        Some(Flag::UpstreamUntrusted)
-    } else {
-        None
-    };
+    let reason = bypass_reason(&outcome);
+    let added = reason.is_some_and(|reason| ctx.record_bypass(&server_name, reason, &target.app));
+    let flag = reason.map(bypass_flag);
     let failed =
         matches!(outcome.error, ErrorKind::AppTls | ErrorKind::UpstreamTls | ErrorKind::UpstreamCertificate | ErrorKind::Internal);
     {
         let mut stats = ctx.shared.stats();
         stats.decrypt_failures += u64::from(failed);
-        stats.pinned_hosts += u64::from(pinned);
+        stats.bypassed_hosts += u64::from(added);
     }
     drop(slot);
-    if let (Some(flag), Some(capture)) = (flag, capture.as_ref()) {
-        if flag == Flag::Pinned {
-            // The connections passed through from now on add nothing to this record.
-            capture.note_once(&format!("pinned {server_name}"));
+    if let (Some(reason), Some(flag)) = (reason, flag) {
+        // Recorded once per host and reason in a session, as the connections passed
+        // through from now on are.
+        let capture = ctx.capture_for_record();
+        if let Some(capture) = capture.filter(|c| c.note_once(&format!("{} {server_name}", reason.name()))) {
+            let mut record = assembler_for(target, &server_name, "https");
+            record.app_key_exchange = key_exchange_name(outcome.app.group);
+            record.upstream_key_exchange = key_exchange_name(outcome.upstream.group);
+            capture.offer(Action::Record(Box::new(record.connection_record(flag, target.started_at, SystemTime::now()))));
         }
-        let mut record = Assembler::new(id, server_name.clone());
-        record.app_key_exchange = key_exchange_name(outcome.app.group);
-        record.upstream_key_exchange = key_exchange_name(outcome.upstream.group);
-        capture.offer(Action::Record(Box::new(record.connection_record(flag, started_at, SystemTime::now()))));
     }
     let o = &outcome;
     ctx.log(
@@ -400,10 +732,9 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
             o.pinning,
             o.unparsed,
             o.upgraded,
-            match flag {
-                Some(Flag::Pinned) => " flag=pinned",
-                Some(Flag::UpstreamUntrusted) => " flag=upstreamUntrusted",
-                _ => "",
+            match reason {
+                Some(reason) => format!(" bypass={}{}", reason.name(), if added { " (added)" } else { "" }),
+                None => String::new(),
             }
         ),
     );
@@ -513,6 +844,7 @@ async fn relay_h2(
     ctx: &Arc<Ctx>,
     flow: &Flow,
     conn: Conn,
+    host: &str,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     capture: Option<Arc<CaptureSession>>,
@@ -520,7 +852,7 @@ async fn relay_h2(
     evictable: Option<Arc<Evictable>>,
 ) -> Outcome {
     let pinning = conn.pinning;
-    let host = conn.hello().and_then(|hello| hello.server_name.clone()).unwrap_or_default();
+    let client_certificate_requested = conn.client_certificate_requested;
     let sessions = match conn.into_h2() {
         Ok(sessions) => sessions,
         Err(conn) => return Outcome::of(&conn, false),
@@ -531,7 +863,7 @@ async fn relay_h2(
         Err(_) => unreachable!("the halves of one stream"),
     };
     let capture = capture.zip(assembler);
-    let totals = h2::relay(ctx.clone(), flow, sessions, stream, &host, ctx.capture_mode(), capture, evictable).await;
+    let totals = h2::relay(ctx.clone(), flow, sessions, stream, host, ctx.capture_mode(), capture, evictable).await;
     Outcome {
         error: ErrorKind::None,
         message: totals.message,
@@ -542,6 +874,7 @@ async fn relay_h2(
         plaintext_up: totals.plaintext_up,
         plaintext_down: totals.plaintext_down,
         pinning,
+        client_certificate_requested,
         app,
         upstream,
         unparsed: false,

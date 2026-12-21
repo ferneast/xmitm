@@ -12,10 +12,19 @@ flows of an App Proxy network extension, and runs inside that process's memory l
 The host hands over each new flow by id and performs three operations on it when the
 proxy asks: read once, write a buffer, close. Everything else happens in the library:
 
-- **Forward or decrypt.** Connections to port 443 of a host on the decrypt list are
-  decrypted; the rest are forwarded byte for byte. A client that rejects the proxy's
-  certificate (an alert, or a close during the handshake) marks the host as pinned, and
-  the host's later connections in the session are passed through.
+- **Routed by their first bytes.** The proxy reads what the client sends first while it
+  connects upstream, on any port: a TLS ClientHello is decrypted, an HTTP/1.x request
+  line is forwarded and recorded as plain HTTP, anything else is forwarded byte for byte
+  and recorded once per host and port. A server that speaks first (SMTP, FTP) is
+  forwarded at once: when it sends before the client, or the client stays silent for
+  300 ms after the upstream connected. Hosts on the `bypassHosts` list of `rules.json`
+  are passed through.
+- **A bypass table that outlives the process.** A host is added to `bypassed.json` in
+  the data directory, and its later connections are passed through, when decrypting it
+  fails in a way a retry would not fix: the client rejects the proxy's certificate (an
+  alert, or a close during the handshake), the server's certificate fails verification,
+  or the server requires a client certificate. The host removes entries by rewriting the
+  file and reloading.
 - **Upstream sockets with a large send buffer.** The proxy resolves names with
   `DNSServiceGetAddrInfo`, connects with Happy Eyeballs, and gives every upstream socket
   a 1 MiB kernel send buffer. Data still waiting in the host's buffers counts against
@@ -49,8 +58,9 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
   to a session directory: an index of JSON lines plus each message's head and body.
   Each exchange records when the request was read in full and when the response head
   arrived from the server, which splits its duration into sending, waiting and
-  receiving. A slow disk truncates a body instead of holding a connection back. A connection to a
-  listed host that was not decrypted gets a record of its own saying why. A session
+  receiving. A slow disk truncates a body instead of holding a connection back. A host
+  that was not decrypted gets a record of its own saying why, once per reason in a
+  session. Records carry the client's signing identifier. A session
   that reaches a limit is followed by a new one at the next decrypted connection, and
   the oldest ended sessions are deleted to keep the directory within its retention.
 
@@ -58,7 +68,8 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
 
 - **Reads the whole ClientHello before answering.** The server name, the offered ALPN
   protocols and whether post-quantum key exchange was offered decide whether the
-  connection is intercepted. A passed-through connection gets its original bytes back,
+  connection is intercepted. A ClientHello without a server name, as for a connection to
+  an IP address, is answered with a certificate for the address the client connected to. A passed-through connection gets its original bytes back,
   unchanged. Bytes that are not a ClientHello pass through on their own.
 - **Handshakes with the server first.** The client is answered only after the upstream
   handshake has finished, with the protocol the server chose. A server whose certificate
@@ -99,20 +110,25 @@ keys and values of the wrong type are ignored.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `decryptHosts` | Host names whose port 443 connections are decrypted; `*.example.com` matches subdomains. `rules.json` in the data directory replaces the list on reload. | none: decryption is off |
+| `decrypt` | Decrypt at all. With `false` every connection is forwarded without being read. `xmitm_proxy_set_decrypt` changes it while the proxy runs. | `true` |
+| `decryptHosts` | Host names whose TLS connections are decrypted; `*.example.com` matches subdomains, and an empty list turns decryption off. | `["*"]`: every host |
 | `http2` | Relay HTTP/2 when the server chooses it. | `true` |
 | `capture` | `none`, `heads` or `bodies`. | `bodies` |
-| `captureSeconds`, `captureRequests`, `captureMiB` | When a capture session ends. | 180, 100, 50 |
-| `captureRetainMiB`, `captureRetainSessions` | What the capture directory keeps, oldest ended sessions deleted first. | 200, 100 |
+| `captureSeconds`, `captureRequests`, `captureMiB` | When a capture session ends. | 1800, 5000, 200 |
+| `captureRetainMiB`, `captureRetainSessions` | What the capture directory keeps, oldest ended sessions deleted first. | 500, 100 |
 | `captureNotification` | A Darwin notification posted when a session's index grows. | none |
 | `memoryLimitMiB` | The memory limit thresholds are derived from where the system reports none; headroom is counted below it. Ignored where the system has a limit. | 15 MiB assumed |
 | `forwardInFlightKiB` | The byte budget. | derived from the memory limit |
 | `maxDecrypts` | Connections decrypted at once. | derived from the memory limit |
 | `engineHeapMiB` | The engine heap at which decrypted connections stop reading. | derived from the memory limit |
 | `decryptFloorMiB`, `readFloorMiB` | Headroom below which new connections are not decrypted, and reads pause. | derived from the memory limit |
-| `leafCertificates` | Leaf certificates kept signed. | 16 |
+| `leafCertificates` | Leaf certificates kept signed. | 64 |
 | `sendBufferKiB` | `SO_SNDBUF` of upstream sockets. | 1024 |
 | `workerThreads` | Runtime threads, 1 to 8. | 2 |
+
+`rules.json` in the data directory is read at start and on every reload:
+`{"bypassHosts": ["*.example.com"]}` passes those hosts through, and
+`{"decrypt": false}` forwards every connection. A `decryptHosts` key there is ignored.
 
 ## Building
 

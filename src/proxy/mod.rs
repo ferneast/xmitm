@@ -27,7 +27,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustls::client::danger::ServerCertVerifier;
 use tokio::sync::mpsc;
@@ -37,11 +37,11 @@ use crate::http1::Capture;
 use crate::Hello;
 use budget::{Budget, BudgetSnapshot};
 use capture::CaptureSession;
-use config::Settings;
+use config::{Rules, Settings};
 use flow::{Kind, ReadResult, Slot};
 use host::{Close, Host, Level, WriteBuffer};
 use memory::{Available, Sample, Thresholds};
-use policy::{Decision, HostList, PinningTracker};
+use policy::{BypassReason, BypassTable, Decision, HostList};
 use slots::{Acquired, Slots};
 
 /// How long a connection waits for a decrypt slot before it is passed through. A
@@ -56,6 +56,7 @@ const MIN_IDLE: Duration = Duration::from_secs(5);
 /// How long `stop` waits for the runtime, and for the capture writer.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RULES_FILE: &str = "rules.json";
+const BYPASS_FILE: &str = "bypassed.json";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -69,20 +70,29 @@ pub struct Stats {
     pub headroom_pauses: u64,
     pub decrypted: u64,
     pub active_decrypts: u64,
-    /// Port 443 connections whose hello was read and then passed through.
+    /// TLS connections whose hello was read and then passed through.
     pub passed_through: u64,
-    /// Of those, connections to listed hosts, by reason.
+    /// Of those, by reason.
     pub passed_busy: u64,
     pub passed_low_memory: u64,
     pub passed_unsupported: u64,
+    pub passed_excluded: u64,
     pub passed_pinned: u64,
+    pub passed_untrusted: u64,
+    pub passed_client_certificate: u64,
     pub passed_session_over: u64,
+    /// Connections recorded as plain HTTP, forwarded as neither TLS nor HTTP, and
+    /// forwarded because the server spoke first.
+    pub plain_http: u64,
+    pub not_http: u64,
+    pub server_first: u64,
     /// Connections that waited for a decrypt slot, and decrypted connections asked to
     /// close for one.
     pub slot_waits: u64,
     pub evictions: u64,
     pub decrypt_failures: u64,
-    pub pinned_hosts: u64,
+    /// Hosts added to the bypass table.
+    pub bypassed_hosts: u64,
     pub engine_pauses: u64,
     pub capture_sessions: u64,
 }
@@ -102,6 +112,10 @@ pub struct Shared {
     capture: Mutex<Option<Arc<CaptureSession>>>,
     thresholds: Thresholds,
     available: Available,
+    /// The bypass table's size, for snapshots.
+    bypass_table: AtomicUsize,
+    /// What `Ctx::decryption_allowed` said last, for the snapshot.
+    decryption_allowed: AtomicBool,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,8 +185,6 @@ pub struct Options {
     pub available: Available,
     /// Tests share one allocator across every test running at once.
     pub heap: Heap,
-    /// The port whose connections may be decrypted.
-    pub decrypt_port: u16,
     pub slot_wait: Duration,
     pub min_idle: Duration,
 }
@@ -183,7 +195,6 @@ impl Default for Options {
             verifier: None,
             available: memory::system_available(),
             heap: Arc::new(|| crate::heap_stats().0),
-            decrypt_port: 443,
             slot_wait: SLOT_WAIT,
             min_idle: MIN_IDLE,
         }
@@ -204,6 +215,7 @@ pub struct Destination {
 enum Command {
     Flow(Destination),
     Reload,
+    SetDecrypt(bool),
     Stop,
 }
 
@@ -217,6 +229,8 @@ pub struct Snapshot {
     /// The engine's heap now, and its peak since the last reset.
     pub heap: (usize, usize),
     pub certificates: u64,
+    /// Hosts in the bypass table now.
+    pub bypass_table: usize,
     pub decrypting: bool,
     pub capturing: bool,
     pub failed: bool,
@@ -268,6 +282,8 @@ impl Proxy {
             capture: Mutex::new(None),
             thresholds,
             available: options.available.clone(),
+            bypass_table: AtomicUsize::new(0),
+            decryption_allowed: AtomicBool::new(false),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(settings.worker_threads)
@@ -300,7 +316,11 @@ impl Proxy {
                 mib(thresholds.decrypt_floor),
                 mib(thresholds.engine_heap),
                 thresholds.max_decrypts,
-                if hosts.is_empty() { "off".to_string() } else { format!("{} hosts, capture {:?}", hosts.len(), settings.capture) },
+                if !settings.decrypt || hosts.is_empty() {
+                    "off".to_string()
+                } else {
+                    format!("{} host patterns, capture {:?}", hosts.len(), settings.capture)
+                },
                 kib(settings.send_buffer),
             ),
         );
@@ -344,6 +364,12 @@ impl Proxy {
         let _ = self.commands.send(Command::Reload);
     }
 
+    /// Turns decryption on or off for new connections, in place of the configuration's
+    /// `decrypt`: the host's say, such as whether the user may decrypt at all.
+    pub fn set_decrypt(&self, on: bool) {
+        let _ = self.commands.send(Command::SetDecrypt(on));
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let shared = &self.shared;
         Snapshot {
@@ -355,7 +381,8 @@ impl Proxy {
             budget: shared.budget.snapshot(),
             heap: crate::heap_stats(),
             certificates: shared.engine().map_or(0, |e| e.certs_minted()),
-            decrypting: shared.engine().is_some(),
+            bypass_table: shared.bypass_table.load(Ordering::Acquire),
+            decrypting: shared.engine().is_some() && shared.decryption_allowed.load(Ordering::Acquire),
             capturing: shared.capture().is_some_and(|c| c.is_active()),
             failed: shared.failed.load(Ordering::Acquire),
         }
@@ -447,6 +474,7 @@ async fn dispatch(ctx: Arc<Ctx>, mut commands: mpsc::UnboundedReceiver<Command>)
                 tokio::spawn(relay::serve(ctx.clone(), destination));
             }
             Command::Reload => ctx.reload(),
+            Command::SetDecrypt(on) => ctx.set_decrypt(on),
             Command::Stop => break,
         }
     }
@@ -480,8 +508,13 @@ fn close_all(shared: &Shared) {
 pub(crate) struct Ctx {
     pub shared: Arc<Shared>,
     pub settings: Settings,
-    hosts: Mutex<HostList>,
-    pinning: Mutex<PinningTracker>,
+    /// The decrypt list of the configuration: every host unless a profile limits it.
+    hosts: HostList,
+    /// From the app's rules file, read again on reload.
+    rules: Mutex<RuleState>,
+    /// The configuration's `decrypt`, then the host's `set_decrypt`.
+    decrypt: AtomicBool,
+    bypass: Mutex<BypassTable>,
     pub slots: Slots,
     /// Held while a capture session that reached a limit is replaced.
     renewing: Mutex<()>,
@@ -489,25 +522,40 @@ pub(crate) struct Ctx {
     verifier: Option<Arc<dyn ServerCertVerifier>>,
     available: Available,
     heap: Heap,
-    pub decrypt_port: u16,
     data_directory: PathBuf,
+}
+
+struct RuleState {
+    excluded: HostList,
+    forward_only: bool,
+}
+
+impl RuleState {
+    fn read(directory: &std::path::Path) -> RuleState {
+        let rules = std::fs::read(directory.join(RULES_FILE)).map(|b| Rules::parse(&b)).unwrap_or_default();
+        RuleState { excluded: HostList::new(&rules.bypass_hosts), forward_only: rules.forward_only }
+    }
 }
 
 impl Ctx {
     fn new(parts: CtxParts) -> Ctx {
         let slots = Slots::new(parts.shared.thresholds.max_decrypts, parts.options.slot_wait, parts.options.min_idle);
+        let bypass = BypassTable::load(Some(parts.data_directory.join(BYPASS_FILE)));
+        parts.shared.bypass_table.store(bypass.len(), Ordering::Release);
+        let decrypt = parts.settings.decrypt;
         Ctx {
             shared: parts.shared,
             settings: parts.settings,
-            hosts: Mutex::new(parts.hosts),
-            pinning: Mutex::new(PinningTracker::default()),
+            hosts: parts.hosts,
+            rules: Mutex::new(RuleState::read(&parts.data_directory)),
+            decrypt: AtomicBool::new(decrypt),
+            bypass: Mutex::new(bypass),
             slots,
             renewing: Mutex::new(()),
             authority: parts.authority,
             verifier: parts.options.verifier,
             available: parts.options.available,
             heap: parts.options.heap,
-            decrypt_port: parts.options.decrypt_port,
             data_directory: parts.data_directory,
         }
     }
@@ -520,12 +568,25 @@ impl Ctx {
         self.shared.thresholds
     }
 
-    /// Decryption is on while the decrypt list has entries and the CA made an engine.
-    pub fn decrypts(&self, port: u16) -> Option<Arc<Engine>> {
-        if port != self.decrypt_port || locked(&self.hosts).is_empty() {
+    /// The engine while connections are decrypted: the configuration and the rules allow
+    /// it, the decrypt list has entries and the CA made an engine. None forwards every
+    /// connection without reading its first bytes.
+    pub fn decrypts(&self) -> Option<Arc<Engine>> {
+        if !self.decryption_allowed() {
             return None;
         }
         self.shared.engine()
+    }
+
+    fn decryption_allowed(&self) -> bool {
+        self.decrypt.load(Ordering::Acquire) && !self.hosts.is_empty() && !locked(&self.rules).forward_only
+    }
+
+    fn set_decrypt(&self, on: bool) {
+        if self.decrypt.swap(on, Ordering::AcqRel) != on {
+            self.log(Level::Info, &format!("decrypt={on}"));
+        }
+        self.ensure_decryption();
     }
 
     /// The capture mode for a connection being intercepted now.
@@ -537,10 +598,12 @@ impl Ctx {
         }
     }
 
-    /// Creates the engine, and the capture session, once the decrypt list has entries.
+    /// Creates the engine, and the capture session, once decryption is allowed.
     fn ensure_decryption(&self) {
-        // Start and reload both run on the dispatcher, so this check does not race.
-        if locked(&self.hosts).is_empty() || self.shared.engine().is_some() {
+        // Start, reload and set_decrypt all run on the dispatcher, so this does not race.
+        let allowed = self.decryption_allowed();
+        self.shared.decryption_allowed.store(allowed, Ordering::Release);
+        if !allowed || self.shared.engine().is_some() {
             return;
         }
         let Some(authority) = self.authority.as_ref() else {
@@ -602,37 +665,41 @@ impl Ctx {
         true
     }
 
+    /// Reads the rules file and the bypass table again: the app writes the one and deletes
+    /// entries from the other before asking for a reload.
     fn reload(&self) {
-        let path = self.data_directory.join(RULES_FILE);
-        let hosts = match std::fs::read(&path) {
-            Ok(bytes) => config::rules_hosts(&bytes).unwrap_or_else(|| self.settings.decrypt_hosts.clone()),
-            Err(_) => self.settings.decrypt_hosts.clone(),
+        let rules = RuleState::read(&self.data_directory);
+        let (excluded, forward_only) = (rules.excluded.len(), rules.forward_only);
+        *locked(&self.rules) = rules;
+        let bypassed = {
+            let mut table = locked(&self.bypass);
+            table.reload();
+            table.len()
         };
-        let list = HostList::new(&hosts);
-        self.log(Level::Info, &format!("rules reloaded: {} hosts", list.len()));
-        *locked(&self.hosts) = list;
-        // The developer may have changed the app since a host refused the certificate.
-        let pinned = std::mem::take(&mut *locked(&self.pinning)).len();
-        if pinned > 0 {
-            self.log(Level::Info, &format!("pinned hosts forgotten: {pinned}"));
-        }
+        self.shared.bypass_table.store(bypassed, Ordering::Release);
+        self.log(
+            Level::Info,
+            &format!("rules reloaded: {excluded} bypass patterns, {bypassed} hosts in the bypass table, forwardOnly={forward_only}"),
+        );
         self.ensure_decryption();
     }
 
-    pub fn is_listed(&self, host: &str) -> bool {
-        locked(&self.hosts).contains(host)
-    }
-
     /// Everything but the decrypt slot, which `decrypt_slot` takes for an `Intercept`.
-    pub fn admit(&self, hello: &Hello) -> Decision {
-        let Some(name) = hello.server_name.as_deref().filter(|_| hello.interceptable_with(self.settings.http2)) else {
+    /// `target` is what the app connected to, the name decided by when the ClientHello
+    /// carries none.
+    pub fn admit(&self, hello: &Hello, target: &str) -> Decision {
+        let name = hello.server_name.as_deref().unwrap_or(target);
+        if name.is_empty() || !hello.offers_relayed(self.settings.http2) {
             return Decision::NotInterceptable;
-        };
-        if !self.is_listed(name) {
+        }
+        if !self.hosts.contains(name) {
             return Decision::NotListed;
         }
-        if locked(&self.pinning).is_pinned(name) {
-            return Decision::Pinned;
+        if locked(&self.rules).excluded.contains(name) {
+            return Decision::Excluded;
+        }
+        if let Some(reason) = locked(&self.bypass).reason(name) {
+            return Decision::Bypassed(reason);
         }
         if self.low_on_memory() {
             return Decision::LowMemory;
@@ -664,9 +731,29 @@ impl Ctx {
         acquired
     }
 
-    /// True when this marked the host pinned.
-    pub fn record_pinning(&self, host: &str, pinning: crate::Pinning) -> bool {
-        locked(&self.pinning).record(host, pinning)
+    /// Adds `host` to the bypass table; true when this added it.
+    pub fn record_bypass(&self, host: &str, reason: BypassReason, app: &str) -> bool {
+        let (result, size) = {
+            let mut table = locked(&self.bypass);
+            (table.record(host, reason, app, SystemTime::now()), table.len())
+        };
+        self.shared.bypass_table.store(size, Ordering::Release);
+        match result {
+            Ok(added) => added,
+            Err(e) => {
+                self.log(Level::Error, &format!("bypass table not written: {e}"));
+                true
+            }
+        }
+    }
+
+    /// The capture session a record goes to, starting a new one when the last reached a
+    /// limit; None when capture is off or the session was stopped.
+    pub fn capture_for_record(&self) -> Option<Arc<CaptureSession>> {
+        if !self.capture_continues() {
+            return None;
+        }
+        self.shared.capture().filter(|c| c.is_active())
     }
 
     /// Returns once the process has headroom above the read floor.

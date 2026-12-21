@@ -40,9 +40,11 @@ pub struct Limits {
     pub bytes: u64,
 }
 
+/// Decrypting every connection of an app while it is used: one cold start alone can
+/// make a hundred requests.
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { seconds: 180, requests: 100, bytes: 50 << 20 }
+        Limits { seconds: 1800, requests: 5000, bytes: 200 << 20 }
     }
 }
 
@@ -55,7 +57,7 @@ pub struct Retention {
 
 impl Default for Retention {
     fn default() -> Retention {
-        Retention { bytes: 200 << 20, sessions: 100 }
+        Retention { bytes: 500 << 20, sessions: 100 }
     }
 }
 
@@ -458,6 +460,8 @@ fn post(name: &Option<CString>) {
 pub struct Record {
     pub id: String,
     pub started_at: SystemTime,
+    /// The signing identifier of the app that opened the connection.
+    pub app: String,
     pub host: String,
     pub method: String,
     pub url: String,
@@ -503,6 +507,17 @@ pub enum Flag {
     /// A connection record: passed through, as the app offered no protocol the proxy
     /// relays (its ALPN list is the record's protocol).
     UnsupportedProtocol,
+    /// A connection record: passed through, as the host is on the app's bypass list.
+    Excluded,
+    /// A connection record: the server asked for a client certificate and failed the
+    /// handshake without one, so the host's connections are passed through from now on.
+    ClientCertificateRequired,
+    /// A connection record: neither TLS nor HTTP, forwarded as it was. Written when the
+    /// connection ends, with its bytes in the body counts.
+    NotHttp,
+    /// A connection record: the server spoke first (SMTP, FTP, IMAP), so the connection
+    /// was forwarded without waiting for the app. Written when it ends, as `NotHttp` is.
+    ServerFirst,
 }
 
 impl Flag {
@@ -516,15 +531,16 @@ impl Flag {
             Flag::TooManyConnections => "tooManyConnections",
             Flag::LowMemory => "lowMemory",
             Flag::UnsupportedProtocol => "unsupportedProtocol",
+            Flag::Excluded => "excluded",
+            Flag::ClientCertificateRequired => "clientCertificateRequired",
+            Flag::NotHttp => "notHTTP",
+            Flag::ServerFirst => "serverFirst",
         }
     }
 
     /// Marks a record of the connection itself rather than of an exchange.
     fn is_connection(self) -> bool {
-        matches!(
-            self,
-            Flag::Pinned | Flag::UpstreamUntrusted | Flag::TooManyConnections | Flag::LowMemory | Flag::UnsupportedProtocol
-        )
+        !matches!(self, Flag::Truncated | Flag::Upgraded | Flag::Incomplete)
     }
 }
 
@@ -535,6 +551,9 @@ impl Record {
         let mut map = Map::new();
         map.insert("id".into(), json!(self.id));
         map.insert("startedAt".into(), json!(iso8601(self.started_at)));
+        if !self.app.is_empty() {
+            map.insert("app".into(), json!(self.app));
+        }
         map.insert("host".into(), json!(self.host));
         map.insert("method".into(), json!(self.method));
         map.insert("url".into(), json!(self.url));
@@ -611,6 +630,13 @@ pub struct Assembler {
     pub connection_id: u64,
     /// The TLS server name, used when a request has no Host header.
     pub server_name: String,
+    /// The signing identifier of the app that opened the connection.
+    pub app: String,
+    /// `https` for a decrypted connection, `http` for plain HTTP, `tcp` for anything else;
+    /// the scheme of the records' URLs.
+    pub scheme: &'static str,
+    /// The server's port, in URLs when it is not the scheme's default.
+    pub port: u16,
     pub protocol: String,
     pub app_key_exchange: Option<String>,
     pub upstream_key_exchange: Option<String>,
@@ -625,6 +651,9 @@ impl Assembler {
         Assembler {
             connection_id,
             server_name,
+            app: String::new(),
+            scheme: "https",
+            port: 443,
             protocol: "http/1.1".into(),
             app_key_exchange: None,
             upstream_key_exchange: None,
@@ -665,7 +694,8 @@ impl Assembler {
                 let record = Record {
                     id: id.clone(),
                     started_at: now,
-                    url: url(head.target.as_deref().unwrap_or(""), &host),
+                    app: self.app.clone(),
+                    url: url(self.scheme, head.target.as_deref().unwrap_or(""), &self.authority(&host)),
                     host,
                     method: head.method.unwrap_or_default(),
                     status: None,
@@ -719,15 +749,31 @@ impl Assembler {
         }
     }
 
+    /// `host`, with the port when it is not the scheme's default.
+    fn authority(&self, host: &str) -> String {
+        let default = match self.scheme {
+            "https" => 443,
+            "http" => 80,
+            _ => 0,
+        };
+        let bracketed = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
+        if self.port == default {
+            bracketed
+        } else {
+            format!("{bracketed}:{}", self.port)
+        }
+    }
+
     /// A record for the connection itself rather than an exchange: `CONNECT` to the
     /// server name, carrying `flag`.
     pub fn connection_record(&self, flag: Flag, started_at: SystemTime, now: SystemTime) -> Record {
         let mut record = Record {
             id: format!("{}-connection", self.connection_id),
             started_at,
+            app: self.app.clone(),
             host: self.server_name.clone(),
             method: "CONNECT".into(),
-            url: format!("https://{}", self.server_name),
+            url: format!("{}://{}", self.scheme, self.authority(&self.server_name)),
             status: None,
             protocol: self.protocol.clone(),
             app_key_exchange: self.app_key_exchange.clone(),
@@ -778,13 +824,15 @@ fn host_without_port(value: &str) -> String {
     value.split(':').next().unwrap_or(value).to_string()
 }
 
-fn url(target: &str, host: &str) -> String {
+/// `authority` is the host, with a port that is not the scheme's default.
+fn url(scheme: &str, target: &str, authority: &str) -> String {
     if target.starts_with("http://") || target.starts_with("https://") {
         target.to_string()
-    } else if target == "*" {
-        format!("https://{host}")
+    } else if target == "*" || !target.starts_with('/') {
+        // `*` (OPTIONS) and an authority (CONNECT) name no path.
+        format!("{scheme}://{authority}")
     } else {
-        format!("https://{host}{target}")
+        format!("{scheme}://{authority}{target}")
     }
 }
 

@@ -194,6 +194,17 @@ pub unsafe extern "C" fn xmitm_proxy_reload(proxy: *mut Proxy) {
     })
 }
 
+/// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_proxy_set_decrypt(proxy: *mut Proxy, on: u8) {
+    guard((), || {
+        if let Some(proxy) = proxy.as_ref() {
+            proxy.set_decrypt(on != 0);
+        }
+    })
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct XmitmSnapshot {
@@ -220,7 +231,7 @@ pub struct XmitmSnapshot {
     pub decrypted: u64,
     pub passed_through: u64,
     pub decrypt_failures: u64,
-    pub pinned_hosts: u64,
+    pub bypassed_hosts: u64,
     pub engine_heap: u64,
     pub engine_heap_peak: u64,
     pub engine_pauses: u64,
@@ -234,6 +245,13 @@ pub struct XmitmSnapshot {
     pub passed_pinned: u64,
     pub passed_session_over: u64,
     pub capture_sessions: u64,
+    pub passed_excluded: u64,
+    pub passed_untrusted: u64,
+    pub passed_client_certificate: u64,
+    pub plain_http: u64,
+    pub not_http: u64,
+    pub server_first: u64,
+    pub bypass_table: u64,
     pub has_memory: u8,
     pub has_available: u8,
     pub decrypting: u8,
@@ -273,7 +291,7 @@ pub unsafe extern "C" fn xmitm_proxy_snapshot(proxy: *mut Proxy, out: *mut Xmitm
             decrypted: s.stats.decrypted,
             passed_through: s.stats.passed_through,
             decrypt_failures: s.stats.decrypt_failures,
-            pinned_hosts: s.stats.pinned_hosts,
+            bypassed_hosts: s.stats.bypassed_hosts,
             engine_heap: s.heap.0 as u64,
             engine_heap_peak: s.heap.1 as u64,
             engine_pauses: s.stats.engine_pauses,
@@ -287,6 +305,13 @@ pub unsafe extern "C" fn xmitm_proxy_snapshot(proxy: *mut Proxy, out: *mut Xmitm
             passed_pinned: s.stats.passed_pinned,
             passed_session_over: s.stats.passed_session_over,
             capture_sessions: s.stats.capture_sessions,
+            passed_excluded: s.stats.passed_excluded,
+            passed_untrusted: s.stats.passed_untrusted,
+            passed_client_certificate: s.stats.passed_client_certificate,
+            plain_http: s.stats.plain_http,
+            not_http: s.stats.not_http,
+            server_first: s.stats.server_first,
+            bypass_table: s.bypass_table as u64,
             has_memory: u8::from(s.memory.is_some()),
             has_available: u8::from(s.available.is_some()),
             decrypting: u8::from(s.decrypting),

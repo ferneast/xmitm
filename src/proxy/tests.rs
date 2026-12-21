@@ -18,6 +18,7 @@ use http::{HeaderMap, HeaderValue, Request, Response};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, NamedGroup, ServerConfig, ServerConnection, StreamOwned};
 use serde_json::Value;
 
@@ -151,7 +152,8 @@ struct Setup {
     authority: Option<Authority>,
     /// The CA upstream certificates must chain to.
     upstream_ca: Option<Ca>,
-    decrypt_port: u16,
+    /// Files in the data directory before the proxy starts, as an earlier run left them.
+    files: Vec<(&'static str, Vec<u8>)>,
     /// In place of the default wait for a decrypt slot, and quiet time before an idle
     /// decrypted connection may be closed for a new one.
     slot_wait: Option<Duration>,
@@ -168,6 +170,9 @@ impl Harness {
         ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
+        for (name, contents) in &setup.files {
+            std::fs::write(directory.join(name), contents).unwrap();
+        }
         let host = FakeHost::default();
         let verifier = setup.upstream_ca.as_ref().map(|ca| {
             WebPkiServerVerifier::builder_with_provider(roots(ca), Arc::new(provider())).build().unwrap()
@@ -179,7 +184,6 @@ impl Harness {
             verifier,
             available: Arc::new(|| None),
             heap: Arc::new(|| 0),
-            decrypt_port: setup.decrypt_port,
             slot_wait: setup.slot_wait.unwrap_or(defaults.slot_wait),
             min_idle: setup.min_idle.unwrap_or(defaults.min_idle),
         };
@@ -326,6 +330,109 @@ fn silent_server() -> u16 {
 fn refused_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// Greets each client, as an SMTP server does, then sends back what it reads.
+fn greeting_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = stream;
+                if writer.write_all(b"220 hello").is_ok() {
+                    let _ = io::copy(&mut reader, &mut writer);
+                }
+                let _ = writer.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
+/// Plain HTTP: answers a request with the length and checksum of its body, then closes.
+fn plain_http_origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    if let Some((head_end, length)) = request_extent(&request) {
+                        if request.len() >= head_end + length {
+                            let answer = answer_for(&request[head_end..head_end + length]);
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}", answer.len());
+                            break;
+                        }
+                    }
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let _ = stream.shutdown(Shutdown::Write);
+                let _ = io::copy(&mut stream, &mut io::sink());
+            });
+        }
+    });
+    port
+}
+
+fn serve_with(config: ServerConfig) -> u16 {
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let config = config.clone();
+            thread::spawn(move || {
+                let _ = serve_https(config, stream);
+            });
+        }
+    });
+    port
+}
+
+/// An HTTPS origin reached by address: its certificate is for 127.0.0.1, whatever the
+/// ClientHello names.
+fn address_origin(ca: &Ca) -> u16 {
+    let p = Arc::new(provider());
+    let minter = LeafMinter::new(&ca.key, ORIGIN_CN, 4, &p).unwrap();
+    let key = minter.certified_key("127.0.0.1").unwrap();
+    let mut config = ServerConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    serve_with(config)
+}
+
+/// An HTTPS origin that requires a client certificate issued by `ca`.
+fn mutual_tls_origin(ca: &Ca) -> u16 {
+    let p = Arc::new(provider());
+    let minter = Arc::new(LeafMinter::new(&ca.key, ORIGIN_CN, 4, &p).unwrap());
+    let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(roots(ca), p.clone()).build().unwrap();
+    let mut config = ServerConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(clients)
+        .with_cert_resolver(minter);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    serve_with(config)
+}
+
+fn address_client_config(ca: &Ca) -> Arc<rustls::ClientConfig> {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots(ca))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
 }
 
 /// An HTTPS origin for any server name, with certificates from `ca`: it answers a
@@ -599,7 +706,6 @@ fn decrypts_and_captures_with_post_quantum_on_both_sides() {
             config: serde_json::json!({ "decryptHosts": [HOST], "captureNotification": "xmitm.test.capture" }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -618,7 +724,7 @@ fn decrypts_and_captures_with_post_quantum_on_both_sides() {
     assert_eq!(records.len(), 1, "{records:?}");
     let record = &records[0];
     assert_eq!(record["method"], "POST");
-    assert_eq!(record["url"], format!("https://{HOST}/upload"));
+    assert_eq!(record["url"], format!("https://{HOST}:{port}/upload"));
     assert_eq!(record["status"], 200);
     assert_eq!(record["appKeyExchange"], "X25519MLKEM768");
     assert_eq!(record["upstreamKeyExchange"], "X25519MLKEM768");
@@ -635,45 +741,244 @@ fn decrypts_and_captures_with_post_quantum_on_both_sides() {
 }
 
 #[test]
-fn a_host_that_pins_is_passed_through_from_then_on() {
+fn a_host_that_pins_is_kept_in_the_bypass_table_until_the_app_deletes_it() {
     let ca = new_ca();
     let upstream = origin_ca();
     let port = https_origin(&upstream, ORIGIN_CN);
     let trusted_by_app = origin_ca_copy(&upstream);
     let harness = Harness::start(
         "pinning",
-        Setup {
-            config: serde_json::json!({ "decryptHosts": [HOST] }),
-            authority: Some(authority(&ca)),
-            upstream_ca: Some(upstream),
-            decrypt_port: port,
-            ..Setup::default()
-        },
+        Setup { authority: Some(authority(&ca)), upstream_ca: Some(upstream), ..Setup::default() },
     );
     // The app trusts only the origin's CA, as a pinning app trusts only its own key.
     let refused = https_request(harness.open(None, port), &trusted_by_app, b"first");
     assert!(refused.is_err(), "the app refuses the proxy's certificate");
-    wait_until(|| harness.stats().pinned_hosts == 1);
+    wait_until(|| harness.stats().bypassed_hosts == 1);
+    let table: Value = serde_json::from_slice(&std::fs::read(harness.directory.join("bypassed.json")).unwrap()).unwrap();
+    assert_eq!(table["hosts"][0]["host"], HOST);
+    assert_eq!(table["hosts"][0]["reason"], "pinned");
+    assert_eq!(table["hosts"][0]["app"], "test.app");
 
     let exchange = https_request(harness.open(None, port), &trusted_by_app, b"second").unwrap();
     assert!(exchange.response.ends_with(&answer_for(b"second")));
-    let stats = harness.stats();
-    assert_eq!((stats.decrypted, stats.passed_through, stats.decrypt_failures), (1, 1, 1));
-    assert_eq!(stats.passed_pinned, 1);
-
-    // A reload forgets it: the developer may have changed the app meanwhile.
+    // A reload keeps it: only the app's deleting the entry has the host decrypted again.
     harness.proxy.reload();
-    let refused = https_request(harness.open(None, port), &trusted_by_app, b"third");
-    assert!(refused.is_err(), "the host is decrypted again after a reload");
-    wait_until(|| harness.stats().pinned_hosts == 2);
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"third").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"third")));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.passed_through, stats.decrypt_failures, stats.passed_pinned), (1, 2, 1, 2));
+    assert_eq!(harness.proxy.snapshot().bypass_table, 1);
+
+    std::fs::write(harness.directory.join("bypassed.json"), br#"{"hosts": []}"#).unwrap();
+    harness.proxy.reload();
+    let refused = https_request(harness.open(None, port), &trusted_by_app, b"fourth");
+    assert!(refused.is_err(), "the host is decrypted again once its entry is gone");
+    wait_until(|| harness.stats().bypassed_hosts == 2);
 
     let directory = harness.capture_directory();
     let records = records(&directory);
-    // The connection passed through between them adds no record of its own.
+    // One record per host and reason in a session.
     let ids: Vec<&str> = records.iter().map(|r| r["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["1-connection", "3-connection"], "{records:?}");
+    assert_eq!(ids, ["1-connection"], "{records:?}");
     assert_eq!(records[0]["method"], "CONNECT");
     assert_eq!(records[0]["flags"], serde_json::json!(["pinned"]));
+    assert_eq!(records[0]["app"], "test.app");
+}
+
+#[test]
+fn the_bypass_table_of_an_earlier_run_is_read_at_start() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let table = format!(r#"{{"hosts": [{{"host": "{HOST}", "reason": "upstreamUntrusted", "since": "x", "app": "a"}}]}}"#);
+    let harness = Harness::start(
+        "bypass-restart",
+        Setup {
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            files: vec![("bypassed.json", table.into_bytes())],
+            ..Setup::default()
+        },
+    );
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"direct")));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.passed_untrusted), (0, 1));
+    let records = records(&harness.capture_directory());
+    assert_eq!(records[0]["flags"], serde_json::json!(["upstreamUntrusted"]));
+}
+
+#[test]
+fn a_server_that_requires_a_client_certificate_is_bypassed() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = mutual_tls_origin(&upstream);
+    let harness = Harness::start(
+        "client-certificate",
+        Setup { authority: Some(authority(&ca)), upstream_ca: Some(origin_ca_copy(&upstream)), ..Setup::default() },
+    );
+    assert!(https_request(harness.open(None, port), &ca, b"first").is_err(), "the proxy has no certificate to present");
+    wait_until(|| harness.stats().bypassed_hosts == 1);
+    let table: Value = serde_json::from_slice(&std::fs::read(harness.directory.join("bypassed.json")).unwrap()).unwrap();
+    assert_eq!(table["hosts"][0]["reason"], "clientCertificateRequired");
+
+    // Passed through from now on: the app, with no certificate either, fails on its own.
+    let _ = https_request(harness.open(None, port), &origin_ca_copy(&upstream), b"second");
+    wait_until(|| harness.stats().passed_client_certificate == 1);
+    let records = records(&harness.capture_directory());
+    // The request the server never answered, and one record for the host.
+    let connections: Vec<&Value> = records.iter().filter(|r| r["method"] == "CONNECT").collect();
+    assert_eq!(connections.len(), 1, "{records:?}");
+    assert_eq!(connections[0]["flags"], serde_json::json!(["clientCertificateRequired"]));
+    assert!(records.iter().any(|r| r["id"] == "1-0" && r["flags"] == serde_json::json!(["incomplete"])), "{records:?}");
+}
+
+#[test]
+fn a_connection_to_an_address_is_decrypted_with_a_certificate_for_it() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = address_origin(&upstream);
+    let harness = Harness::start(
+        "address",
+        Setup { authority: Some(authority(&ca)), upstream_ca: Some(upstream), ..Setup::default() },
+    );
+    // A ClientHello for an IP address names no server; the app accepts the proxy's
+    // certificate only if it carries the address as an IP address SAN.
+    let conn = ClientConnection::new(address_client_config(&ca), ServerName::try_from("127.0.0.1").unwrap()).unwrap();
+    let mut tls = StreamOwned::new(conn, harness.open(None, port));
+    tls.write_all(b"GET /ip HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\nip").unwrap();
+    tls.flush().unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).unwrap();
+    assert!(String::from_utf8_lossy(&response).ends_with(&answer_for(b"ip")));
+    wait_until(|| harness.stats().decrypted == 1);
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["url"], format!("https://127.0.0.1:{port}/ip"));
+    assert_eq!(records[0]["status"], 200);
+}
+
+#[test]
+fn plain_http_is_recorded_while_it_is_forwarded() {
+    let ca = new_ca();
+    let port = plain_http_origin();
+    let harness = Harness::start("plain-http", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    // Recorded under the Host header's name, though the app connected to an address.
+    let mut app = harness.open(None, port);
+    app.write_all(b"POST /form HTTP/1.1\r\nHost: plain.test\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+    let mut response = Vec::new();
+    app.read_to_end(&mut response).unwrap();
+    assert!(String::from_utf8_lossy(&response).ends_with(&answer_for(b"hello")));
+    drop(app);
+    wait_until(|| harness.stats().active_flows == 0);
+    assert_eq!((harness.stats().plain_http, harness.stats().decrypted), (1, 0));
+    let directory = harness.capture_directory();
+    let records = records(&directory);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["method"], "POST");
+    assert_eq!(record["url"], format!("http://plain.test:{port}/form"));
+    assert_eq!(record["status"], 200);
+    assert_eq!(record["app"], "test.app");
+    assert_eq!(record["flags"], serde_json::json!([]));
+    let request = std::fs::read(directory.join(format!("{}.request", record["id"].as_str().unwrap()))).unwrap();
+    assert!(request.ends_with(b"hello"));
+}
+
+#[test]
+fn other_protocols_are_forwarded_and_recorded_once() {
+    let ca = new_ca();
+    let port = echo_server();
+    let harness = Harness::start("not-http", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    for round in 0..2u8 {
+        let mut app = harness.open(None, port);
+        let sent = [0u8, 1, 2, round, 4, 5];
+        app.write_all(&sent).unwrap();
+        app.shutdown(Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        app.read_to_end(&mut received).unwrap();
+        assert_eq!(received, sent);
+    }
+    wait_until(|| harness.stats().active_flows == 0);
+    assert_eq!(harness.stats().not_http, 2);
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["url"], format!("tcp://127.0.0.1:{port}"));
+    assert_eq!(records[0]["flags"], serde_json::json!(["notHTTP"]));
+    assert_eq!((records[0]["requestBodyBytes"].as_u64(), records[0]["responseBodyBytes"].as_u64()), (Some(6), Some(6)));
+}
+
+#[test]
+fn a_server_that_speaks_first_is_forwarded_without_waiting_for_the_app() {
+    let ca = new_ca();
+    let port = greeting_server();
+    let harness = Harness::start("server-first", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    let mut app = harness.open(None, port);
+    let mut greeting = [0u8; 9];
+    app.read_exact(&mut greeting).unwrap();
+    assert_eq!(&greeting, b"220 hello");
+    app.write_all(b"QUIT").unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    let mut rest = Vec::new();
+    app.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"QUIT");
+    wait_until(|| harness.stats().active_flows == 0);
+    assert_eq!(harness.stats().server_first, 1);
+    let records = records(&harness.capture_directory());
+    assert_eq!(records[0]["flags"], serde_json::json!(["serverFirst"]));
+}
+
+#[test]
+fn an_app_slow_to_speak_is_forwarded_with_nothing_lost() {
+    let ca = new_ca();
+    let port = echo_server();
+    let harness = Harness::start("slow-app", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    let mut app = harness.open(None, port);
+    // The read asked of the host before the wait ran out delivers these bytes.
+    thread::sleep(Duration::from_millis(600));
+    app.write_all(b"late").unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    let mut received = Vec::new();
+    app.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"late");
+    assert_eq!(harness.stats().server_first, 1);
+}
+
+#[test]
+fn decrypt_off_forwards_without_reading_the_hello() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let harness = Harness::start(
+        "decrypt-off",
+        Setup {
+            config: serde_json::json!({ "decrypt": false }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(origin_ca_copy(&upstream)),
+            ..Setup::default()
+        },
+    );
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"direct")));
+    let snapshot = harness.proxy.snapshot();
+    assert!(!snapshot.decrypting);
+    assert_eq!((snapshot.stats.passed_through, snapshot.stats.decrypted), (0, 0));
+
+    // The rules file can turn it off too.
+    let harness = Harness::start(
+        "rules-forward-only",
+        Setup {
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            files: vec![("rules.json", br#"{"decrypt": false}"#.to_vec())],
+            ..Setup::default()
+        },
+    );
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"direct")));
+    assert_eq!((harness.stats().passed_through, harness.stats().decrypted), (0, 0));
 }
 
 #[test]
@@ -687,7 +992,6 @@ fn an_idle_decrypted_connection_is_closed_for_one_waiting_for_its_slot() {
             config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             min_idle: Some(Duration::ZERO),
             ..Setup::default()
         },
@@ -720,9 +1024,9 @@ fn a_connection_yet_to_send_its_first_request_keeps_its_slot() {
             config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             slot_wait: Some(Duration::from_millis(300)),
             min_idle: Some(Duration::ZERO),
+            ..Setup::default()
         },
     );
     // Opened ahead of its request, as an app with a connection pool does.
@@ -752,9 +1056,9 @@ fn a_busy_connection_keeps_its_slot_and_the_next_is_passed_through_and_recorded(
             config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             slot_wait: Some(Duration::from_millis(300)),
             min_idle: Some(Duration::ZERO),
+            ..Setup::default()
         },
     );
     // Half a request body: an exchange in progress.
@@ -800,7 +1104,6 @@ fn a_capture_session_at_its_limit_is_followed_by_a_new_one() {
             config: serde_json::json!({ "decryptHosts": [HOST], "captureRequests": 1 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -825,7 +1128,31 @@ fn origin_ca_copy(ca: &Ca) -> Ca {
 }
 
 #[test]
-fn hosts_not_listed_are_passed_through_and_rules_reload() {
+fn the_host_turns_decryption_off_and_on_for_new_connections() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let harness = Harness::start(
+        "set-decrypt",
+        Setup { authority: Some(authority(&ca)), upstream_ca: Some(upstream), ..Setup::default() },
+    );
+    // Commands run in order, so each takes effect before the flow opened after it.
+    harness.proxy.set_decrypt(false);
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"direct")));
+    assert!(!harness.proxy.snapshot().decrypting);
+    assert_eq!((harness.stats().passed_through, harness.stats().decrypted), (0, 0));
+
+    harness.proxy.set_decrypt(true);
+    let exchange = https_request(harness.open(None, port), &ca, b"decrypted").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"decrypted")));
+    wait_until(|| harness.stats().decrypted == 1);
+    assert!(harness.proxy.snapshot().decrypting);
+}
+
+#[test]
+fn hosts_not_listed_are_passed_through() {
     let ca = new_ca();
     let upstream = origin_ca();
     let port = https_origin(&upstream, ORIGIN_CN);
@@ -836,22 +1163,46 @@ fn hosts_not_listed_are_passed_through_and_rules_reload() {
             config: serde_json::json!({ "decryptHosts": ["other.test"], "capture": "none" }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
     let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
     assert!(exchange.response.ends_with(&answer_for(b"direct")));
     assert_eq!((harness.stats().passed_through, harness.stats().decrypted), (1, 0));
+    assert!(!harness.directory.join("Capture").exists(), "capture none writes nothing");
+}
 
-    std::fs::write(harness.directory.join("rules.json"), serde_json::to_vec(&serde_json::json!({ "decryptHosts": [HOST] })).unwrap())
-        .unwrap();
+#[test]
+fn bypass_hosts_are_passed_through_and_rules_reload() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let rules = format!(r#"{{"bypassHosts": ["*.test", "{HOST}"]}}"#);
+    let harness = Harness::start(
+        "bypass-hosts",
+        Setup {
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            files: vec![("rules.json", rules.into_bytes())],
+            ..Setup::default()
+        },
+    );
+    let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
+    assert!(exchange.response.ends_with(&answer_for(b"direct")));
+    assert_eq!((harness.stats().passed_excluded, harness.stats().decrypted), (1, 0));
+
+    // An earlier version's rules file: its decrypt list limits nothing any more.
+    std::fs::write(harness.directory.join("rules.json"), br#"{"decryptHosts": ["other.test"]}"#).unwrap();
     // Commands are applied in order, so the reload takes effect before the next flow.
     harness.proxy.reload();
     let exchange = https_request(harness.open(None, port), &ca, b"decrypted").unwrap();
     assert!(exchange.response.ends_with(&answer_for(b"decrypted")));
     wait_until(|| harness.stats().decrypted == 1);
-    assert!(!harness.directory.join("Capture").exists(), "capture none writes nothing");
+    let records = records(&harness.capture_directory());
+    let excluded = records.iter().find(|r| r["id"] == "1-connection").expect("a record of the excluded connection");
+    assert_eq!(excluded["flags"], serde_json::json!(["excluded"]));
+    assert_eq!(excluded["url"], format!("https://{HOST}:{port}"));
 }
 
 #[test]
@@ -894,7 +1245,6 @@ fn concurrent_decrypted_uploads_arrive_whole_within_a_small_budget() {
             config: serde_json::json!({ "decryptHosts": [HOST], "forwardInFlightKiB": 64, "capture": "heads" }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -1101,7 +1451,6 @@ fn relays_http2_streams_with_trailers_and_captures_them() {
             config: serde_json::json!({ "decryptHosts": [HOST] }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -1120,7 +1469,7 @@ fn relays_http2_streams_with_trailers_and_captures_them() {
     for (i, record) in records.iter().enumerate() {
         assert_eq!(record["protocol"], "h2");
         assert_eq!(record["method"], "POST");
-        assert_eq!(record["url"], format!("https://{HOST}/upload/{i}"));
+        assert_eq!(record["url"], format!("https://{HOST}:{port}/upload/{i}"));
         assert_eq!(record["status"], 200);
         assert_eq!(record["requestBodyBytes"], bodies[i].len());
         assert_eq!(record["appKeyExchange"], "X25519MLKEM768");
@@ -1148,7 +1497,6 @@ fn answers_421_for_a_request_to_another_host_and_relays_the_rest() {
             config: serde_json::json!({ "decryptHosts": [HOST] }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -1193,7 +1541,6 @@ fn with_http2_on_a_server_without_it_is_relayed_as_http11() {
             config: serde_json::json!({ "decryptHosts": [HOST] }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -1221,7 +1568,6 @@ fn concurrent_http2_streams_arrive_whole_within_a_small_budget() {
             }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -1258,7 +1604,6 @@ fn concurrent_http2_downloads_arrive_whole_within_a_small_budget() {
             config: serde_json::json!({ "decryptHosts": [HOST], "forwardInFlightKiB": 64 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             ..Setup::default()
         },
     );
@@ -1314,7 +1659,6 @@ fn an_idle_http2_connection_is_sent_goaway_for_one_waiting_for_its_slot() {
             config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
-            decrypt_port: port,
             min_idle: Some(Duration::ZERO),
             ..Setup::default()
         },

@@ -85,9 +85,9 @@ typedef struct {
     uint64_t budget_waits;
     uint64_t decrypts_active;
     uint64_t decrypted;
-    uint64_t passed_through; // port 443 connections read and then passed through
+    uint64_t passed_through; // TLS connections read and then passed through
     uint64_t decrypt_failures;
-    uint64_t pinned_hosts;
+    uint64_t bypassed_hosts; // hosts added to the bypass table
     uint64_t engine_heap;      // bytes the engine allocated and holds
     uint64_t engine_heap_peak; // since the last reset
     uint64_t engine_pauses;
@@ -95,18 +95,27 @@ typedef struct {
     uint64_t max_decrypts; // connections decrypted at once, at most
     uint64_t slot_waits;   // connections that waited for a decrypt slot
     uint64_t evictions;    // idle decrypted connections closed for a waiting one
-    // Connections to listed hosts passed through, by reason: every slot stayed taken,
-    // memory was low, the app offered no protocol the proxy relays, the app pinned its
-    // certificate, the capture session ended for good.
+    // TLS connections passed through, by reason: every slot stayed taken, memory was low,
+    // the app offered no protocol the proxy relays, the host is in the bypass table for
+    // pinning, the capture session ended for good.
     uint64_t passed_busy;
     uint64_t passed_low_memory;
     uint64_t passed_unsupported;
     uint64_t passed_pinned;
     uint64_t passed_session_over;
     uint64_t capture_sessions; // started, a new one each time the last reached a limit
+    // More reasons: the host is on the rules file's bypass list, or in the bypass table
+    // for an untrusted server certificate or a required client certificate.
+    uint64_t passed_excluded;
+    uint64_t passed_untrusted;
+    uint64_t passed_client_certificate;
+    uint64_t plain_http;   // connections recorded as plain HTTP
+    uint64_t not_http;     // forwarded as neither TLS nor HTTP
+    uint64_t server_first; // forwarded because the server spoke first
+    uint64_t bypass_table; // hosts in the bypass table now
     uint8_t has_memory;
     uint8_t has_available;
-    uint8_t decrypting; // the decrypt list has entries and the CA made an engine
+    uint8_t decrypting; // decryption is allowed and the CA made an engine
     uint8_t capturing;  // a capture session is open
     uint8_t failed;     // the proxy's thread failed: stop the proxy
 } XmitmSnapshot;
@@ -128,14 +137,18 @@ int32_t xmitm_ca_generate(const char *common_name, uint8_t *key_out, size_t key_
                           uint8_t *cert_out, size_t cert_cap, size_t *cert_len);
 
 // Starts the proxy. `config` is a JSON object (see the README for its keys). Captures
-// go under `data_directory`/Capture; `data_directory`/rules.json is read on reload.
+// go under `data_directory`/Capture. `data_directory`/rules.json is read at start and on
+// reload; `data_directory`/bypassed.json holds the bypass table, which the proxy adds to.
 // Without a CA (ca_key NULL) every connection is forwarded. Upstream certificates are
 // verified with the operating system's trust store. Returns NULL on failure.
 XmitmProxy *xmitm_proxy_start(const XmitmHost *host, const uint8_t *config, size_t config_length,
                               const char *data_directory, const uint8_t *ca_key, size_t ca_key_length,
                               const char *ca_common_name);
-// Reads rules.json again; applies to new connections.
+// Reads rules.json and bypassed.json again; applies to new connections.
 void xmitm_proxy_reload(XmitmProxy *proxy);
+// Turns decryption on (1) or off (0) for new connections, in place of the config's
+// `decrypt`. Off, connections are forwarded without being read.
+void xmitm_proxy_set_decrypt(XmitmProxy *proxy, uint8_t on);
 void xmitm_proxy_snapshot(XmitmProxy *proxy, XmitmSnapshot *out);
 void xmitm_proxy_reset_peaks(XmitmProxy *proxy);
 // Writes up to `capacity` entries, ordered by flow id; returns how many flows are open.

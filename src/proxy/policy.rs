@@ -1,6 +1,12 @@
 //! Which connections are decrypted, and what a session learned about hosts.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use serde_json::{json, Value};
+
+use crate::proxy::capture::iso8601;
 
 /// One entry of the decrypt list.
 ///
@@ -78,42 +84,128 @@ impl HostList {
     }
 }
 
-/// Hosts that refused the proxy's certificate during this session; their connections
-/// are passed through from then on, so the app keeps working and the capture can say
-/// why the host is missing.
-#[derive(Default)]
-pub struct PinningTracker {
-    pinned: HashSet<String>,
+/// Why a host is in the bypass table: decrypting it fails, and would fail again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BypassReason {
+    /// The app refused the proxy's certificate, typically because it pins the server's.
+    Pinned,
+    /// The server's certificate failed verification: an app that trusts a private CA or
+    /// a self-signed certificate the system does not.
+    UpstreamUntrusted,
+    /// The server asked for a client certificate and failed the handshake without one:
+    /// the proxy cannot present the app's.
+    ClientCertificateRequired,
 }
 
-impl PinningTracker {
-    /// Hosts remembered at most, so a session cannot grow the set without bound.
-    pub const CAPACITY: usize = 256;
-
-    pub fn len(&self) -> usize {
-        self.pinned.len()
-    }
-
-    pub fn is_pinned(&self, host: &str) -> bool {
-        self.pinned.contains(&host.to_ascii_lowercase())
-    }
-
-    /// Records how one intercepted connection to `host` ended. True when this marked the
-    /// host pinned. Only an alert or a close during the handshake counts: a connection
-    /// that finished its handshake and closed unused is how a client warms up a
-    /// connection too, and counting it pinned a host that a client had only warmed up.
-    pub fn record(&mut self, host: &str, pinning: crate::Pinning) -> bool {
-        match pinning {
-            crate::Pinning::Alert | crate::Pinning::ClosedInHandshake => {
-                let host = host.to_ascii_lowercase();
-                if self.pinned.contains(&host) || self.pinned.len() >= Self::CAPACITY {
-                    return false;
-                }
-                self.pinned.insert(host)
-            }
-            crate::Pinning::ClosedWithoutData | crate::Pinning::None => false,
+impl BypassReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            BypassReason::Pinned => "pinned",
+            BypassReason::UpstreamUntrusted => "upstreamUntrusted",
+            BypassReason::ClientCertificateRequired => "clientCertificateRequired",
         }
     }
+
+    fn parse(name: &str) -> Option<BypassReason> {
+        [BypassReason::Pinned, BypassReason::UpstreamUntrusted, BypassReason::ClientCertificateRequired]
+            .into_iter()
+            .find(|r| r.name() == name)
+    }
+}
+
+/// How one intercepted connection's handshake shows the app refused the proxy's
+/// certificate. Only an alert or a close during the handshake counts: a connection that
+/// finished its handshake and closed unused is how a client warms up a connection too,
+/// and counting it pinned a host that a client had only warmed up.
+pub fn shows_pinning(pinning: crate::Pinning) -> bool {
+    matches!(pinning, crate::Pinning::Alert | crate::Pinning::ClosedInHandshake)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BypassEntry {
+    pub reason: BypassReason,
+    /// When the host was added, ISO 8601 in UTC.
+    pub since: String,
+    /// The signing identifier of the app whose connection failed.
+    pub app: String,
+}
+
+/// Hosts whose decryption failed in a way a retry does not fix. Their connections are
+/// passed through from then on, so the app keeps working and the capture can say why the
+/// host is missing.
+///
+/// Kept in a file the app reads and edits (`bypassed.json`), so it outlives the process
+/// and a rules reload; the app deletes an entry to have the host decrypted again, then
+/// asks for a reload, which reads the file back.
+pub struct BypassTable {
+    entries: HashMap<String, BypassEntry>,
+    path: Option<PathBuf>,
+}
+
+impl BypassTable {
+    /// Hosts kept at most, so failures cannot grow the file without bound.
+    pub const CAPACITY: usize = 256;
+
+    /// Reads the table from `path`; a missing or unreadable file is an empty table. None
+    /// keeps it in memory only.
+    pub fn load(path: Option<PathBuf>) -> BypassTable {
+        let mut table = BypassTable { entries: HashMap::new(), path };
+        table.reload();
+        table
+    }
+
+    /// Takes the file as it is now, with the entries the app deleted gone.
+    pub fn reload(&mut self) {
+        let Some(path) = self.path.as_ref() else { return };
+        self.entries = std::fs::read(path).map(|bytes| parse_table(&bytes)).unwrap_or_default();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn reason(&self, host: &str) -> Option<BypassReason> {
+        self.entries.get(&normalized(host)).map(|e| e.reason)
+    }
+
+    /// Adds `host` and writes the file. True when this added it.
+    pub fn record(&mut self, host: &str, reason: BypassReason, app: &str, now: SystemTime) -> Result<bool, String> {
+        let host = normalized(host);
+        if host.is_empty() || self.entries.contains_key(&host) || self.entries.len() >= Self::CAPACITY {
+            return Ok(false);
+        }
+        self.entries.insert(host, BypassEntry { reason, since: iso8601(now), app: app.to_string() });
+        self.save().map(|()| true)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(path) = self.path.as_ref() else { return Ok(()) };
+        let mut hosts: Vec<(&String, &BypassEntry)> = self.entries.iter().collect();
+        hosts.sort_by(|a, b| (&a.1.since, a.0).cmp(&(&b.1.since, b.0)));
+        let list: Vec<Value> = hosts
+            .into_iter()
+            .map(|(host, e)| json!({ "host": host, "reason": e.reason.name(), "since": e.since, "app": e.app }))
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&json!({ "hosts": list })).map_err(|e| e.to_string())?;
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path)).map_err(|e| e.to_string())
+    }
+}
+
+/// Entries without a host or with an unknown reason are dropped.
+fn parse_table(bytes: &[u8]) -> HashMap<String, BypassEntry> {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else { return HashMap::new() };
+    let Some(hosts) = value.get("hosts").and_then(Value::as_array) else { return HashMap::new() };
+    hosts
+        .iter()
+        .filter_map(|entry| {
+            let host = normalized(entry.get("host")?.as_str()?);
+            let reason = BypassReason::parse(entry.get("reason")?.as_str()?)?;
+            let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+            (!host.is_empty()).then(|| (host, BypassEntry { reason, since: text("since"), app: text("app") }))
+        })
+        .take(BypassTable::CAPACITY)
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,8 +214,10 @@ pub enum Decision {
     /// No server name, or an ALPN list without a protocol the proxy relays.
     NotInterceptable,
     NotListed,
-    /// The app refused the proxy's certificate since the rules were last loaded.
-    Pinned,
+    /// The host is on the app's bypass list.
+    Excluded,
+    /// The host is in the bypass table.
+    Bypassed(BypassReason),
     /// As many connections are decrypted as the memory budget allows, and none closed
     /// while the connection waited.
     Busy,
@@ -139,7 +233,8 @@ impl Decision {
             Decision::Intercept => "intercept",
             Decision::NotInterceptable => "notInterceptable",
             Decision::NotListed => "notListed",
-            Decision::Pinned => "pinned",
+            Decision::Excluded => "excluded",
+            Decision::Bypassed(reason) => reason.name(),
             Decision::Busy => "busy",
             Decision::LowMemory => "lowMemory",
             Decision::SessionOver => "sessionOver",
@@ -187,32 +282,54 @@ mod tests {
         assert!(list.contains("OK.test"));
     }
 
-    #[test]
-    fn alerts_and_handshake_closes_pin_a_host() {
-        let mut t = PinningTracker::default();
-        assert!(t.record("A.test", Pinning::Alert));
-        assert!(t.is_pinned("a.test"));
-        assert!(!t.record("a.test", Pinning::Alert), "already pinned");
-        assert!(t.record("b.test", Pinning::ClosedInHandshake));
+    fn scratch(test: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("xmitm-bypass-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join("bypassed.json")
     }
 
     #[test]
-    fn a_close_without_data_is_not_evidence() {
-        let mut t = PinningTracker::default();
-        for _ in 0..5 {
-            assert!(!t.record("warm.test", Pinning::ClosedWithoutData));
-        }
-        assert!(!t.is_pinned("warm.test"));
-        assert!(!t.record("ok.test", Pinning::None));
+    fn only_alerts_and_handshake_closes_show_pinning() {
+        assert!(shows_pinning(Pinning::Alert));
+        assert!(shows_pinning(Pinning::ClosedInHandshake));
+        assert!(!shows_pinning(Pinning::ClosedWithoutData), "a warmed-up connection closes the same way");
+        assert!(!shows_pinning(Pinning::None));
     }
 
     #[test]
-    fn the_tracker_is_bounded() {
-        let mut t = PinningTracker::default();
-        for i in 0..PinningTracker::CAPACITY {
-            assert!(t.record(&format!("h{i}.test"), Pinning::Alert));
+    fn the_bypass_table_outlives_the_process_and_takes_the_apps_deletions() {
+        let path = scratch("persist");
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_797_825_879);
+        let mut table = BypassTable::load(Some(path.clone()));
+        assert!(table.record("Pinned.test.", BypassReason::Pinned, "app.one", now).unwrap());
+        assert!(!table.record("pinned.test", BypassReason::UpstreamUntrusted, "app.one", now).unwrap(), "already in");
+        assert!(table.record("mtls.test", BypassReason::ClientCertificateRequired, "app.two", now).unwrap());
+
+        let reloaded = BypassTable::load(Some(path.clone()));
+        assert_eq!(reloaded.reason("PINNED.test"), Some(BypassReason::Pinned));
+        assert_eq!(reloaded.reason("mtls.test"), Some(BypassReason::ClientCertificateRequired));
+        assert_eq!(reloaded.entries["mtls.test"].app, "app.two");
+        assert_eq!(reloaded.entries["mtls.test"].since, "2026-12-21T04:04:39.000Z");
+
+        // The app deletes an entry, then asks for a reload.
+        std::fs::write(&path, br#"{"hosts": [{"host": "mtls.test", "reason": "clientCertificateRequired"},
+            {"host": "odd.test", "reason": "unknown"}, {"reason": "pinned"}]}"#).unwrap();
+        table.reload();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.reason("pinned.test"), None);
+        std::fs::write(&path, b"garbage").unwrap();
+        table.reload();
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn the_bypass_table_is_bounded() {
+        let mut t = BypassTable::load(None);
+        for i in 0..BypassTable::CAPACITY {
+            assert!(t.record(&format!("h{i}.test"), BypassReason::Pinned, "", SystemTime::now()).unwrap());
         }
-        assert!(!t.record("one-more.test", Pinning::Alert));
-        assert_eq!(t.pinned.len(), PinningTracker::CAPACITY);
+        assert!(!t.record("one-more.test", BypassReason::Pinned, "", SystemTime::now()).unwrap());
+        assert_eq!(t.len(), BypassTable::CAPACITY);
     }
 }
