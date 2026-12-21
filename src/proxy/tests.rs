@@ -1507,7 +1507,8 @@ fn h2_origin(runtime: &tokio::runtime::Runtime, ca: &Ca, cn: &str) -> u16 {
                     None => answer_for(&body).into_bytes(),
                 };
                 let answer = Fixed::new(data, Some(trailers));
-                Ok::<_, hyper::Error>(Response::builder().header("x-path", path).body(answer).unwrap())
+                let response = Response::builder().header("x-path", path).header("content-type", "Image/WebP");
+                Ok::<_, hyper::Error>(response.body(answer).unwrap())
             });
             tokio::spawn(hyper::server::conn::http2::Builder::new(Spawn).serve_connection(io, service));
         }
@@ -1580,6 +1581,7 @@ fn relays_http2_streams_with_trailers_and_captures_them() {
         assert_eq!(record["method"], "POST");
         assert_eq!(record["url"], format!("https://{HOST}:{port}/upload/{i}"));
         assert_eq!(record["status"], 200);
+        assert_eq!(record["responseContentType"], "image/webp");
         assert_eq!(record["requestBodyBytes"], bodies[i].len());
         assert_eq!(record["appKeyExchange"], "X25519MLKEM768");
         assert_eq!(record["flags"], serde_json::json!([]));

@@ -475,6 +475,9 @@ pub struct Record {
     pub request_body_bytes: u64,
     pub response_head_bytes: u64,
     pub response_body_bytes: u64,
+    /// The response's media type, `image/webp` for example: its `Content-Type` lowercased,
+    /// without parameters.
+    pub response_content_type: Option<String>,
     /// When the request was read in full from the app, counted from `started_at`. With
     /// `response_head_milliseconds` this splits the duration into sending the request,
     /// waiting for the server and receiving the response.
@@ -579,6 +582,9 @@ impl Record {
         map.insert("requestBodyBytes".into(), json!(self.request_body_bytes));
         map.insert("responseHeadBytes".into(), json!(self.response_head_bytes));
         map.insert("responseBodyBytes".into(), json!(self.response_body_bytes));
+        if let Some(media_type) = &self.response_content_type {
+            map.insert("responseContentType".into(), json!(media_type));
+        }
         if let Some(ms) = self.request_end_milliseconds {
             map.insert("requestEndMilliseconds".into(), json!(ms));
         }
@@ -714,6 +720,7 @@ impl Assembler {
                     request_body_bytes: 0,
                     response_head_bytes: 0,
                     response_body_bytes: 0,
+                    response_content_type: None,
                     request_end_milliseconds: None,
                     response_head_milliseconds: None,
                     duration_milliseconds: None,
@@ -734,6 +741,8 @@ impl Assembler {
                 let Some(entry) = self.open.get_mut(&sequence) else { return Vec::new() };
                 entry.record.status = Some(event.status);
                 entry.record.response_head_bytes = event.data.len() as u64;
+                let content_type = Head::parse(&event.data).header("content-type").and_then(media_type);
+                entry.record.response_content_type = content_type;
                 let at = entry.record.milliseconds_until(now);
                 entry.record.response_head_milliseconds.get_or_insert(at);
                 let id = entry.record.id.clone();
@@ -791,6 +800,7 @@ impl Assembler {
             request_body_bytes: 0,
             response_head_bytes: 0,
             response_body_bytes: 0,
+            response_content_type: None,
             request_end_milliseconds: None,
             response_head_milliseconds: None,
             duration_milliseconds: None,
@@ -877,6 +887,12 @@ impl Head {
     }
 }
 
+/// `text/html; charset=utf-8` → `text/html`; nil when nothing is left.
+fn media_type(value: &str) -> Option<String> {
+    let media_type = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    (!media_type.is_empty()).then_some(media_type)
+}
+
 // MARK: - Time
 
 /// `2026-12-20T05:30:07.123Z`.
@@ -954,7 +970,8 @@ mod tests {
         assert_eq!(actions, vec![Action::Append { record_id: "7-0".into(), file: "7-0.request".into(), data: head.to_vec() }]);
         a.consume(event(EventKind::RequestBody, 0, 0, b"abc"), at(1));
         a.consume(event(EventKind::RequestEnd, 0, 0, b""), at(4));
-        a.consume(event(EventKind::ResponseHead, 0, 201, b"HTTP/1.1 201 Created\r\n\r\n"), at(31));
+        let response = b"HTTP/1.1 201 Created\r\nContent-Type: Application/JSON ; charset=utf-8\r\n\r\n";
+        a.consume(event(EventKind::ResponseHead, 0, 201, response), at(31));
         a.consume(event(EventKind::ResponseBody, 0, 0, b"ok"), at(33));
         let actions = a.consume(event(EventKind::ResponseEnd, 0, 0, b""), at(40));
         let [Action::Record(record)] = actions.as_slice() else { panic!("{actions:?}") };
@@ -970,6 +987,7 @@ mod tests {
         assert!(json.contains(r#""url":"https://api.test/upload?x=1""#), "slashes stay unescaped: {json}");
         assert!(json.contains(r#""requestEndMilliseconds":4,"#), "{json}");
         assert!(json.contains(r#""responseHeadMilliseconds":31,"#), "{json}");
+        assert!(json.contains(r#""responseContentType":"application/json","#), "{json}");
         assert!(!json.contains("upstreamKeyExchange"), "absent values are left out: {json}");
     }
 
