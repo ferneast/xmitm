@@ -61,7 +61,8 @@ datagrams, each with its far end. Everything else happens in the library:
   its memory until it closes, so the number decrypted at once scales with the memory
   limit (16 at 15 MiB). A connection that finds every slot taken waits up to two
   seconds, and meanwhile the decrypted connection quiet longest (at least five seconds)
-  that has finished an exchange and has no other in progress is closed the way a server
+  that has finished an exchange and has no other in progress (on HTTP/2, a stream the
+  client reset or the server failed counts as finished) is closed the way a server
   closes an idle keep-alive connection: close_notify on HTTP/1.1, GOAWAY on HTTP/2. A
   connection opened ahead of its first request is never closed this way. A connection
   still without a slot is passed through, and logged and recorded as such.

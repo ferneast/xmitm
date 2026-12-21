@@ -23,6 +23,9 @@ pub enum EventKind {
     ResponseEnd = 6,
     /// The connection switched protocols; nothing after this is framed.
     Upgraded = 7,
+    /// An HTTP/2 stream ended before its response did: the app reset it, or the server
+    /// failed it.
+    Abandoned = 8,
 }
 
 #[derive(Debug)]

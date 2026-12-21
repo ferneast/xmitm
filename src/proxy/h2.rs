@@ -69,6 +69,7 @@ pub async fn relay(
         requests: AtomicU64::new(0),
         responses: AtomicU64::new(0),
         completed: AtomicU64::new(0),
+        ended: AtomicU64::new(0),
         last_status: AtomicI32::new(0),
         up: AtomicU64::new(0),
         down: AtomicU64::new(0),
@@ -260,6 +261,8 @@ struct Exchanges {
     last_status: AtomicI32,
     /// Exchanges whose response the app was given whole.
     completed: AtomicU64,
+    /// Exchanges that ended however they did: given whole, reset by the app, or failed.
+    ended: AtomicU64,
     /// Plaintext each way: heads as recorded, bodies as relayed.
     up: AtomicU64,
     down: AtomicU64,
@@ -271,10 +274,13 @@ struct Exchanges {
 }
 
 impl Exchanges {
-    /// An exchange finished, and every stream opened since has too.
+    /// An exchange ended, and every stream opened since has too. A stream the app reset
+    /// or the server failed has ended: an app that cancels a request, as one does for an
+    /// image scrolled away, keeps the connection for others, and the connection would
+    /// otherwise count as busy, holding its decrypt slot, until the app closed it.
     fn is_idle(&self) -> bool {
-        let completed = self.completed.load(Ordering::Acquire);
-        completed > 0 && completed == self.requests.load(Ordering::Acquire)
+        let ended = self.ended.load(Ordering::Acquire);
+        ended > 0 && ended == self.requests.load(Ordering::Acquire)
     }
 
     /// An app that is done with a connection sends GOAWAY and closes it, and the server's
@@ -295,6 +301,9 @@ impl Exchanges {
         if let Some(evictable) = self.evictable.as_ref() {
             evictable.set_idle(false);
         }
+        // Ends with this future when hyper drops it before a response, and otherwise
+        // with the response's body.
+        let exchange = Exchange { exchanges: self.clone(), sequence, whole: false };
         let (parts, body) = request.into_parts();
         let head = request_head(&parts);
         self.up.fetch_add(head.len() as u64, Ordering::Relaxed);
@@ -305,23 +314,24 @@ impl Exchanges {
             let mut response = Response::new(());
             *response.status_mut() = StatusCode::MISDIRECTED_REQUEST;
             let (parts, ()) = response.into_parts();
-            return Ok(self.respond(sequence, parts, None));
+            return Ok(self.respond(exchange, parts, None));
         }
-        let request = Request::from_parts(parts, Relayed::new(Some(body), self.clone(), sequence, Direction::Up));
+        let request = Request::from_parts(parts, Relayed::new(Some(body), self.clone(), sequence, Direction::Up, None));
         sender.ready().await?;
         let response = sender.send_request(request).await?;
         let (parts, body) = response.into_parts();
-        Ok(self.respond(sequence, parts, Some(body)))
+        Ok(self.respond(exchange, parts, Some(body)))
     }
 
-    fn respond(self: Arc<Self>, sequence: u64, parts: response::Parts, body: Option<Incoming>) -> Response<Relayed> {
+    fn respond(self: Arc<Self>, exchange: Exchange, parts: response::Parts, body: Option<Incoming>) -> Response<Relayed> {
+        let sequence = exchange.sequence;
         let status = i32::from(parts.status.as_u16());
         self.responses.fetch_add(1, Ordering::Relaxed);
         self.last_status.store(status, Ordering::Relaxed);
         let head = response_head(&parts);
         self.down.fetch_add(head.len() as u64, Ordering::Relaxed);
         self.record(EventKind::ResponseHead, sequence, status, head);
-        Response::from_parts(parts, Relayed::new(body, self, sequence, Direction::Down))
+        Response::from_parts(parts, Relayed::new(body, self, sequence, Direction::Down, Some(exchange)))
     }
 
     fn body(&self, sequence: u64, direction: Direction, data: &Bytes) {
@@ -396,6 +406,28 @@ fn append_headers(head: &mut Vec<u8>, headers: &HeaderMap) {
     head.extend_from_slice(b"\r\n");
 }
 
+/// One exchange from its request until its stream ends, counted as ended when dropped:
+/// once its response went through whole, or when hyper drops the stream because the app
+/// reset it or the server failed it.
+struct Exchange {
+    exchanges: Arc<Exchanges>,
+    sequence: u64,
+    whole: bool,
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        let exchanges = &self.exchanges;
+        if !self.whole {
+            exchanges.record(EventKind::Abandoned, self.sequence, 0, Vec::new());
+        }
+        exchanges.ended.fetch_add(1, Ordering::AcqRel);
+        if let Some(evictable) = exchanges.evictable.as_ref() {
+            evictable.set_idle(exchanges.is_idle());
+        }
+    }
+}
+
 // MARK: - Bodies
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -412,11 +444,19 @@ pub struct Relayed {
     sequence: u64,
     direction: Direction,
     ended: bool,
+    /// A response's exchange, which ends with it.
+    exchange: Option<Exchange>,
 }
 
 impl Relayed {
-    fn new(inner: Option<Incoming>, exchanges: Arc<Exchanges>, sequence: u64, direction: Direction) -> Relayed {
-        Relayed { inner, exchanges, sequence, direction, ended: false }
+    fn new(
+        inner: Option<Incoming>,
+        exchanges: Arc<Exchanges>,
+        sequence: u64,
+        direction: Direction,
+        exchange: Option<Exchange>,
+    ) -> Relayed {
+        Relayed { inner, exchanges, sequence, direction, ended: false, exchange }
     }
 
     fn end(&mut self) {
@@ -429,10 +469,10 @@ impl Relayed {
             return;
         }
         self.exchanges.completed.fetch_add(1, Ordering::AcqRel);
-        if let Some(evictable) = self.exchanges.evictable.as_ref() {
-            evictable.set_idle(self.exchanges.is_idle());
-        }
         self.exchanges.record(EventKind::ResponseEnd, self.sequence, 0, Vec::new());
+        if let Some(mut exchange) = self.exchange.take() {
+            exchange.whole = true;
+        }
     }
 }
 

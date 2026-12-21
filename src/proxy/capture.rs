@@ -742,6 +742,7 @@ impl Assembler {
             EventKind::ResponseBody => self.append(sequence, event.data, false),
             EventKind::ResponseEnd => self.close(sequence, now, None),
             EventKind::Upgraded => self.close(sequence, now, Some(Flag::Upgraded)),
+            EventKind::Abandoned => self.close(sequence, now, Some(Flag::Incomplete)),
         }
     }
 

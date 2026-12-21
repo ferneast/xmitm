@@ -1798,6 +1798,67 @@ fn an_idle_http2_connection_is_sent_goaway_for_one_waiting_for_its_slot() {
     assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
 }
 
+#[test]
+fn an_http2_connection_whose_app_reset_its_stream_is_idle_and_gives_its_slot_up() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = h2_origin(&runtime, &upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "h2-reset",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "maxDecrypts": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            min_idle: Some(Duration::ZERO),
+            ..Setup::default()
+        },
+    );
+    let first = harness.open(None, port);
+    runtime.block_on(async {
+        first.set_nonblocking(true).unwrap();
+        let first = tokio::net::UnixStream::from_std(first).unwrap();
+        let io = TlsStream::new(first, app_client(&ca, &AppOptions::default()), Vec::new(), Vec::new());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+        let connection = tokio::spawn(connection);
+        // A download larger than the stream window, cancelled after its first data, as an
+        // app cancels an image scrolled out of view and keeps the connection.
+        let size = 1 << 20;
+        let request =
+            Request::builder().uri(format!("https://{HOST}/download/{size}")).body(Fixed::new(Vec::new(), None)).unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let mut body = response.into_body();
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await.unwrap().unwrap();
+        assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+        drop(body);
+
+        // The capture closes the exchange when its stream ends, while the connection and
+        // the session go on.
+        let sessions = std::fs::read_dir(harness.directory.join("Capture")).unwrap();
+        let directory = sessions.map(|e| e.unwrap().path()).next().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while records(&directory).is_empty() {
+            assert!(Instant::now() < deadline, "the reset exchange was not recorded while its connection stayed open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let record = records(&directory).remove(0);
+        assert_eq!(record["url"], format!("https://{HOST}:{port}/download/{size}"));
+        assert_eq!(record["flags"], serde_json::json!(["incomplete"]));
+        assert!(record["responseBodyBytes"].as_u64().unwrap() < size as u64, "{record}");
+
+        // The connection is idle, so the next one's wait for the slot ends it.
+        let second = harness.open(None, port);
+        let waiting = tokio::spawn(h2_app(second, app_client(&ca, &AppOptions::default()), vec![pattern(2048, 4)]));
+        tokio::time::timeout(Duration::from_secs(10), connection).await.unwrap().unwrap().unwrap();
+        drop(sender);
+        waiting.await.unwrap();
+    });
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.evictions, stats.slot_waits, stats.passed_busy), (2, 1, 1, 0));
+}
+
 
 // MARK: - UDP
 
