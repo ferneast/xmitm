@@ -242,7 +242,7 @@ fn note_passthrough(ctx: &Ctx, id: u64, hello: &Hello, decision: Decision, start
         let offered: Vec<String> = hello.alpn.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
         record.protocol = offered.join(",");
     }
-    capture.offer(Action::Record(record.connection_record(flag, started_at, SystemTime::now())));
+    capture.offer(Action::Record(Box::new(record.connection_record(flag, started_at, SystemTime::now()))));
 }
 
 /// False when the app closed, or its read failed, before the hello was complete.
@@ -382,7 +382,7 @@ async fn decrypt(ctx: &Arc<Ctx>, flow: &Flow, mut conn: Conn, stream: TcpStream,
         let mut record = Assembler::new(id, server_name.clone());
         record.app_key_exchange = key_exchange_name(outcome.app.group);
         record.upstream_key_exchange = key_exchange_name(outcome.upstream.group);
-        capture.offer(Action::Record(record.connection_record(flag, started_at, SystemTime::now())));
+        capture.offer(Action::Record(Box::new(record.connection_record(flag, started_at, SystemTime::now()))));
     }
     let o = &outcome;
     ctx.log(

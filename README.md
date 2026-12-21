@@ -46,8 +46,10 @@ proxy asks: read once, write a buffer, close. Everything else happens in the lib
   default QoS the threads lost the CPU to the app sending data, and that data waited in
   memory.
 - **Capture files.** Decrypted requests and responses, HTTP/1.1 and HTTP/2, are written
-  to a session directory: an index of JSON lines plus each message's head and body. A
-  slow disk truncates a body instead of holding a connection back. A connection to a
+  to a session directory: an index of JSON lines plus each message's head and body.
+  Each exchange records when the request was read in full and when the response head
+  arrived from the server, which splits its duration into sending, waiting and
+  receiving. A slow disk truncates a body instead of holding a connection back. A connection to a
   listed host that was not decrypted gets a record of its own saying why. A session
   that reaches a limit is followed by a new one at the next decrypted connection, and
   the oldest ended sessions are deleted to keep the directory within its retention.

@@ -511,6 +511,19 @@ fn answer_for(body: &[u8]) -> String {
     format!("{} {}", body.len(), checksum(body))
 }
 
+/// Both phase marks are set and fall within the exchange. Over HTTP/1.1 the request is
+/// also over before the response starts, as the test origins answer only once they have
+/// read the whole body; over HTTP/2 the end of the request is seen by another task, which
+/// may run after the response head arrived.
+fn assert_phase_marks(record: &Value, ordered: bool) {
+    let mark = |key: &str| record[key].as_u64().unwrap_or_else(|| panic!("{key} missing: {record}"));
+    let (sent, answered, total) = (mark("requestEndMilliseconds"), mark("responseHeadMilliseconds"), mark("durationMilliseconds"));
+    assert!(sent <= total && answered <= total, "{record}");
+    if ordered {
+        assert!(sent <= answered, "{record}");
+    }
+}
+
 fn records(directory: &Path) -> Vec<Value> {
     std::fs::read_to_string(directory.join("index.jsonl"))
         .unwrap_or_default()
@@ -611,6 +624,7 @@ fn decrypts_and_captures_with_post_quantum_on_both_sides() {
     assert_eq!(record["upstreamKeyExchange"], "X25519MLKEM768");
     assert_eq!(record["requestBodyBytes"], body.len());
     assert_eq!(record["flags"], serde_json::json!([]));
+    assert_phase_marks(record, true);
     let id = record["id"].as_str().unwrap();
     let request = std::fs::read(directory.join(format!("{id}.request"))).unwrap();
     assert!(request.ends_with(&body), "the request file holds the head, then the body");
@@ -1111,6 +1125,7 @@ fn relays_http2_streams_with_trailers_and_captures_them() {
         assert_eq!(record["requestBodyBytes"], bodies[i].len());
         assert_eq!(record["appKeyExchange"], "X25519MLKEM768");
         assert_eq!(record["flags"], serde_json::json!([]));
+        assert_phase_marks(record, false);
         let id = record["id"].as_str().unwrap();
         let request = std::fs::read(directory.join(format!("{id}.request"))).unwrap();
         assert!(request.starts_with(format!("POST /upload/{i} HTTP/2\r\n").as_bytes()));
@@ -1280,6 +1295,10 @@ fn concurrent_http2_downloads_arrive_whole_within_a_small_budget() {
     wait_until(|| harness.stats().active_decrypts == 0);
     assert_eq!(harness.stats().decrypt_failures, 0);
     wait_until(|| harness.proxy.snapshot().budget.in_use == 0);
+    // A GET has no body to poll: the end of the request is marked when hyper drops it.
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 8, "{records:?}");
+    records.iter().for_each(|r| assert_phase_marks(r, false));
 }
 
 

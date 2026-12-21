@@ -424,13 +424,15 @@ impl Relayed {
             return;
         }
         self.ended = true;
-        if self.direction == Direction::Down {
-            self.exchanges.completed.fetch_add(1, Ordering::AcqRel);
-            if let Some(evictable) = self.exchanges.evictable.as_ref() {
-                evictable.set_idle(self.exchanges.is_idle());
-            }
-            self.exchanges.record(EventKind::ResponseEnd, self.sequence, 0, Vec::new());
+        if self.direction == Direction::Up {
+            self.exchanges.record(EventKind::RequestEnd, self.sequence, 0, Vec::new());
+            return;
         }
+        self.exchanges.completed.fetch_add(1, Ordering::AcqRel);
+        if let Some(evictable) = self.exchanges.evictable.as_ref() {
+            evictable.set_idle(self.exchanges.is_idle());
+        }
+        self.exchanges.record(EventKind::ResponseEnd, self.sequence, 0, Vec::new());
     }
 }
 

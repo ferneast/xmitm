@@ -471,6 +471,12 @@ pub struct Record {
     pub request_body_bytes: u64,
     pub response_head_bytes: u64,
     pub response_body_bytes: u64,
+    /// When the request was read in full from the app, counted from `started_at`. With
+    /// `response_head_milliseconds` this splits the duration into sending the request,
+    /// waiting for the server and receiving the response.
+    pub request_end_milliseconds: Option<u64>,
+    /// When the response head was read from the server, counted from `started_at`.
+    pub response_head_milliseconds: Option<u64>,
     pub duration_milliseconds: Option<u64>,
     pub flags: Vec<Flag>,
 }
@@ -546,6 +552,12 @@ impl Record {
         map.insert("requestBodyBytes".into(), json!(self.request_body_bytes));
         map.insert("responseHeadBytes".into(), json!(self.response_head_bytes));
         map.insert("responseBodyBytes".into(), json!(self.response_body_bytes));
+        if let Some(ms) = self.request_end_milliseconds {
+            map.insert("requestEndMilliseconds".into(), json!(ms));
+        }
+        if let Some(ms) = self.response_head_milliseconds {
+            map.insert("responseHeadMilliseconds".into(), json!(ms));
+        }
         if let Some(ms) = self.duration_milliseconds {
             map.insert("durationMilliseconds".into(), json!(ms));
         }
@@ -558,8 +570,11 @@ impl Record {
     }
 
     fn finish(&mut self, now: SystemTime) {
-        let elapsed = now.duration_since(self.started_at).unwrap_or_default();
-        self.duration_milliseconds = Some(elapsed.as_millis() as u64);
+        self.duration_milliseconds = Some(self.milliseconds_until(now));
+    }
+
+    fn milliseconds_until(&self, now: SystemTime) -> u64 {
+        now.duration_since(self.started_at).unwrap_or_default().as_millis() as u64
     }
 }
 
@@ -582,8 +597,9 @@ pub enum Action {
     /// Append to `<record_id>.request` or `.response`. Refusing it marks the record
     /// truncated (`Assembler::mark_truncated`).
     Append { record_id: String, file: String, data: Vec<u8> },
-    /// The exchange is over: write its index line.
-    Record(Record),
+    /// The exchange is over: write its index line. Boxed, as a record is several times
+    /// the size of an append.
+    Record(Box<Record>),
 }
 
 struct Open {
@@ -660,6 +676,8 @@ impl Assembler {
                     request_body_bytes: 0,
                     response_head_bytes: 0,
                     response_body_bytes: 0,
+                    request_end_milliseconds: None,
+                    response_head_milliseconds: None,
                     duration_milliseconds: None,
                     flags: Vec::new(),
                 };
@@ -667,11 +685,19 @@ impl Assembler {
                 vec![Action::Append { record_id: id.clone(), file: format!("{id}.request"), data: event.data }]
             }
             EventKind::RequestBody => self.append(sequence, event.data, true),
-            EventKind::RequestEnd => Vec::new(),
+            EventKind::RequestEnd => {
+                if let Some(entry) = self.open.get_mut(&sequence) {
+                    let at = entry.record.milliseconds_until(now);
+                    entry.record.request_end_milliseconds.get_or_insert(at);
+                }
+                Vec::new()
+            }
             EventKind::ResponseHead => {
                 let Some(entry) = self.open.get_mut(&sequence) else { return Vec::new() };
                 entry.record.status = Some(event.status);
                 entry.record.response_head_bytes = event.data.len() as u64;
+                let at = entry.record.milliseconds_until(now);
+                entry.record.response_head_milliseconds.get_or_insert(at);
                 let id = entry.record.id.clone();
                 vec![Action::Append { record_id: id.clone(), file: format!("{id}.response"), data: event.data }]
             }
@@ -710,6 +736,8 @@ impl Assembler {
             request_body_bytes: 0,
             response_head_bytes: 0,
             response_body_bytes: 0,
+            request_end_milliseconds: None,
+            response_head_milliseconds: None,
             duration_milliseconds: None,
             flags: vec![flag],
         };
@@ -736,7 +764,7 @@ impl Assembler {
         let Some(mut entry) = self.open.remove(&sequence) else { return Vec::new() };
         entry.record.flags.extend(flag);
         entry.record.finish(now);
-        vec![Action::Record(entry.record)]
+        vec![Action::Record(Box::new(entry.record))]
     }
 }
 
@@ -840,6 +868,14 @@ mod tests {
         Event { kind, sequence, status, data: data.to_vec() }
     }
 
+    /// A directory of the test's own: tests run in parallel, and a shared name let one
+    /// test delete another's files.
+    fn scratch_root(test: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("xmitm-capture-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
     fn at(ms: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(1_766_208_607_000 + ms)
     }
@@ -860,9 +896,9 @@ mod tests {
         let actions = a.consume(event(EventKind::RequestHead, 0, 0, head), at(0));
         assert_eq!(actions, vec![Action::Append { record_id: "7-0".into(), file: "7-0.request".into(), data: head.to_vec() }]);
         a.consume(event(EventKind::RequestBody, 0, 0, b"abc"), at(1));
-        a.consume(event(EventKind::RequestEnd, 0, 0, b""), at(1));
-        a.consume(event(EventKind::ResponseHead, 0, 201, b"HTTP/1.1 201 Created\r\n\r\n"), at(2));
-        a.consume(event(EventKind::ResponseBody, 0, 0, b"ok"), at(3));
+        a.consume(event(EventKind::RequestEnd, 0, 0, b""), at(4));
+        a.consume(event(EventKind::ResponseHead, 0, 201, b"HTTP/1.1 201 Created\r\n\r\n"), at(31));
+        a.consume(event(EventKind::ResponseBody, 0, 0, b"ok"), at(33));
         let actions = a.consume(event(EventKind::ResponseEnd, 0, 0, b""), at(40));
         let [Action::Record(record)] = actions.as_slice() else { panic!("{actions:?}") };
         assert_eq!(record.host, "api.test");
@@ -871,9 +907,12 @@ mod tests {
         assert_eq!(record.status, Some(201));
         assert_eq!((record.request_body_bytes, record.response_body_bytes), (3, 2));
         assert_eq!(record.duration_milliseconds, Some(40));
+        assert_eq!((record.request_end_milliseconds, record.response_head_milliseconds), (Some(4), Some(31)));
         let json = serde_json::to_string(&record.json()).unwrap();
         assert!(json.starts_with(r#"{"appKeyExchange":"X25519MLKEM768","durationMilliseconds":40,"flags":[]"#), "{json}");
         assert!(json.contains(r#""url":"https://api.test/upload?x=1""#), "slashes stay unescaped: {json}");
+        assert!(json.contains(r#""requestEndMilliseconds":4,"#), "{json}");
+        assert!(json.contains(r#""responseHeadMilliseconds":31,"#), "{json}");
         assert!(!json.contains("upstreamKeyExchange"), "absent values are left out: {json}");
     }
 
@@ -885,6 +924,7 @@ mod tests {
         let [Action::Record(record)] = actions.as_slice() else { panic!() };
         assert_eq!(record.host, "sni.test");
         assert_eq!(record.flags, vec![Flag::Incomplete]);
+        assert_eq!((record.request_end_milliseconds, record.response_head_milliseconds), (None, None));
     }
 
     #[test]
@@ -909,7 +949,7 @@ mod tests {
 
     #[test]
     fn a_session_writes_its_files_and_ends_at_the_request_limit() {
-        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let root = scratch_root("a_session_writes_its_files_and_ends_at_the_request_limit");
         let limits = Limits { seconds: 60, requests: 1, bytes: 1 << 20 };
         let log: Logger = Arc::new(|_, _| {});
         let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
@@ -932,7 +972,7 @@ mod tests {
 
     #[test]
     fn body_pieces_past_the_byte_limit_are_refused() {
-        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let root = scratch_root("body_pieces_past_the_byte_limit_are_refused");
         let limits = Limits { seconds: 60, requests: 10, bytes: 4 };
         let log: Logger = Arc::new(|_, _| {});
         let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
@@ -946,14 +986,14 @@ mod tests {
 
     #[test]
     fn connection_records_do_not_count_toward_the_request_limit() {
-        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let root = scratch_root("connection_records_do_not_count_toward_the_request_limit");
         let limits = Limits { seconds: 60, requests: 1, bytes: 1 << 20 };
         let log: Logger = Arc::new(|_, _| {});
         let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
         let a = Assembler::new(1, "s.test".into());
         let record = a.connection_record(Flag::TooManyConnections, at(0), at(1));
         assert!(record.is_connection_record());
-        assert!(session.offer(Action::Record(record)));
+        assert!(session.offer(Action::Record(Box::new(record))));
         assert!(session.is_active(), "a connection record is not a request");
         assert!(session.note_once("pinned s.test") && !session.note_once("pinned s.test"));
         session.stop(Duration::from_secs(2));
@@ -963,7 +1003,7 @@ mod tests {
 
     #[test]
     fn a_session_that_reached_a_limit_can_be_renewed() {
-        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let root = scratch_root("a_session_that_reached_a_limit_can_be_renewed");
         let limits = Limits { seconds: 60, requests: 10, bytes: 2 };
         let log: Logger = Arc::new(|_, _| {});
         let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
@@ -976,7 +1016,7 @@ mod tests {
 
     #[test]
     fn a_new_session_deletes_the_oldest_ended_ones_beyond_the_retention() {
-        let root = std::env::temp_dir().join(format!("xmitm-capture-{}", random_u16()));
+        let root = scratch_root("a_new_session_deletes_the_oldest_ended_ones_beyond_the_retention");
         let old = |name: &str, ended: bool, size: usize| {
             let directory = root.join(name);
             std::fs::create_dir_all(&directory).unwrap();
