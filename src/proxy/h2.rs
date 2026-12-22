@@ -216,7 +216,7 @@ fn ended(
 }
 
 /// The upstream socket, counted as the HTTP/1.1 relay counts it; its reads wait while
-/// the engine holds too much, as that relay's do.
+/// headroom is low, as that relay's do.
 struct Upstream {
     stream: TcpStream,
     ctx: Arc<Ctx>,

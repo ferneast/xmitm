@@ -6,7 +6,6 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
@@ -39,15 +38,6 @@ pub struct HostBuffer {
     pub(crate) length: usize,
     pub(crate) owner: *mut c_void,
     pub(crate) release: unsafe extern "C" fn(owner: *mut c_void),
-    /// Where the proxy counts it while it holds it.
-    pub(crate) counted: Option<Arc<AtomicUsize>>,
-}
-
-impl HostBuffer {
-    fn count_in(&mut self, total: &Arc<AtomicUsize>) {
-        total.fetch_add(self.length, Ordering::AcqRel);
-        self.counted = Some(total.clone());
-    }
 }
 
 // The host promises the bytes stay valid and unchanged until `release`, which may be
@@ -56,9 +46,6 @@ unsafe impl Send for HostBuffer {}
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
-        if let Some(total) = self.counted.take() {
-            total.fetch_sub(self.length, Ordering::AcqRel);
-        }
         unsafe { (self.release)(self.owner) };
     }
 }
@@ -150,12 +137,9 @@ impl Shared {
     /// From the host, any thread. Data is counted in the budget here, as it arrives, in
     /// place of the reservation: reads that complete together are all in memory before
     /// the runtime gets to them.
-    pub(crate) fn read_done(&self, flow: u64, mut result: ReadResult) {
+    pub(crate) fn read_done(&self, flow: u64, result: ReadResult) {
         let pending = self.flows().get_mut(&flow).and_then(|slot| slot.read.take());
         let Some(PendingRead { sender, reservation }) = pending else { return };
-        if let ReadResult::Data(Chunk::Host(buffer)) = &mut result {
-            buffer.count_in(&self.lent);
-        }
         let held = match &result {
             ReadResult::Data(chunk) => Some(match reservation {
                 Some(mut held) => {
@@ -379,7 +363,9 @@ type Pending<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
 pub type InFlightRead = Pending<Option<(Chunk, Held)>>;
 
 /// A decrypting connection's flow as a byte stream, for a TLS session over it. Reads
-/// are budgeted as the relays' are and wait out the same memory gates; one write is in
+/// are budgeted as the relays' are but never held for memory: the app's acknowledgements
+/// and window updates arrive on it, without which nothing in flight to the app is let
+/// go, and HTTP/2 flow control already bounds what the app may send. One write is in
 /// flight at a time, counted in the budget until the host takes it.
 pub struct FlowIo {
     ctx: Arc<Ctx>,
@@ -411,13 +397,8 @@ impl FlowIo {
     }
 
     fn start_read(&mut self) -> Pending<Option<(Chunk, Held)>> {
-        let ctx = self.ctx.clone();
-        let (id, reservation, hold_time) = (self.id, self.pacer.reservation(), self.pacer.hold_time());
-        Box::pin(async move {
-            ctx.wait_for_headroom().await;
-            ctx.wait_for_engine_heap().await;
-            read_flow(ctx.shared.clone(), id, reservation, hold_time).await
-        })
+        let (reservation, hold_time) = (self.pacer.reservation(), self.pacer.hold_time());
+        Box::pin(read_flow(self.ctx.shared.clone(), self.id, reservation, hold_time))
     }
 
     fn poll_written(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

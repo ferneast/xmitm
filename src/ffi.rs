@@ -264,7 +264,6 @@ pub struct XmitmSnapshot {
     pub bypassed_hosts: u64,
     pub engine_heap: u64,
     pub engine_heap_peak: u64,
-    pub engine_pauses: u64,
     pub certificates: u64,
     pub max_decrypts: u64,
     pub slot_waits: u64,
@@ -333,7 +332,6 @@ pub unsafe extern "C" fn xmitm_proxy_snapshot(proxy: *mut Proxy, out: *mut Xmitm
             bypassed_hosts: s.stats.bypassed_hosts,
             engine_heap: s.heap.0 as u64,
             engine_heap_peak: s.heap.1 as u64,
-            engine_pauses: s.stats.engine_pauses,
             certificates: s.certificates,
             max_decrypts: s.max_decrypts as u64,
             slot_waits: s.stats.slot_waits,
@@ -485,7 +483,7 @@ pub unsafe extern "C" fn xmitm_flow_read_done(
     release: Option<unsafe extern "C" fn(owner: *mut c_void)>,
 ) {
     // Taken over first, so it is released however the call ends.
-    let lent = release.map(|release| HostBuffer { bytes, length, owner, release, counted: None });
+    let lent = release.map(|release| HostBuffer { bytes, length, owner, release });
     guard((), move || {
         let Some(proxy) = proxy.as_ref() else { return };
         let result = match (status, lent) {

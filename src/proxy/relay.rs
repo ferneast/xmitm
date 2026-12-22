@@ -186,7 +186,9 @@ async fn sniff(ctx: &Arc<Ctx>, flow: &Flow, target: &Target, engine: Arc<Engine>
         }
     };
     match kind {
-        FirstBytes::Tls => tls(ctx, flow, target, stream, engine, data, held).await,
+        // Boxed, as is the decryption within: every flow's task holds this future, and
+        // inline these would make it tens of KiB for a flow that is only forwarded.
+        FirstBytes::Tls => Box::pin(tls(ctx, flow, target, stream, engine, data, held)).await,
         FirstBytes::Http => plain_http(ctx, flow, target, stream, Start::Data(data, held, ended)).await,
         FirstBytes::Other => {
             forward_unrecorded(ctx, flow, target, stream, Start::Data(data, held, ended), Flag::NotHttp).await
@@ -441,7 +443,7 @@ async fn tls(
             if let Some(permit) = permit {
                 if conn.intercept_as(ctx.capture_mode(), ctx.settings.http2, &target.host).is_ok() {
                     let name = hello.server_name.unwrap_or_else(|| target.host.clone());
-                    decrypt(ctx, flow, conn, stream, target, name, permit).await;
+                    Box::pin(decrypt(ctx, flow, conn, stream, target, name, permit)).await;
                     return;
                 }
             }
@@ -778,7 +780,6 @@ async fn handshake(
         }
         let Some(side) = conn.awaiting() else { return conn.state() == State::Established };
         ctx.wait_for_headroom().await;
-        ctx.wait_for_engine_heap().await;
         let read = match side {
             Side::App => flow.read(&pacer).await.map(|read| {
                 read.map(|(data, held)| {
@@ -1125,7 +1126,6 @@ async fn read_app(ctx: &Ctx, flow: &Flow, events: Events) {
     let mut pacer = ReadPacer::new();
     loop {
         ctx.wait_for_headroom().await;
-        ctx.wait_for_engine_heap().await;
         match flow.read(&pacer).await {
             Ok(Some((data, held))) => {
                 pacer.record(data.len());
@@ -1149,7 +1149,6 @@ async fn read_app(ctx: &Ctx, flow: &Flow, events: Events) {
 async fn read_upstream(ctx: &Ctx, flow: u64, reader: &OwnedReadHalf, events: Events) {
     loop {
         ctx.wait_for_headroom().await;
-        ctx.wait_for_engine_heap().await;
         match read_chunk(reader).await {
             Ok(Some(data)) => {
                 let held = ctx.shared.budget.charge(data.capacity());

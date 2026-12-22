@@ -26,8 +26,8 @@ pub struct Settings {
     /// on macOS (`memoryLimitMiB`); headroom is then counted below it. Ignored where the
     /// system has a limit of its own.
     pub memory_limit: Option<usize>,
-    /// Thresholds set outright: the byte budget (`forwardInFlightKiB`), `engineHeapMiB`,
-    /// `decryptFloorMiB`, `readFloorMiB` and `maxDecrypts`.
+    /// Thresholds set outright: the byte budget (`forwardInFlightKiB`), `decryptFloorMiB`,
+    /// `readFloorMiB` and `maxDecrypts`.
     pub limits: Overrides,
     /// `leafCertificates`.
     pub leaf_certificates: usize,
@@ -93,7 +93,6 @@ impl Settings {
             in_flight: positive("forwardInFlightKiB").map(|kib| kib as usize * 1024),
             decrypt_floor: mib("decryptFloorMiB"),
             read_floor: mib("readFloorMiB"),
-            engine_heap: mib("engineHeapMiB"),
             max_decrypts: positive("maxDecrypts").map(|n| n as usize),
         };
         if let Some(n) = positive("leafCertificates") {
@@ -225,7 +224,7 @@ mod tests {
 
     #[test]
     fn reads_the_limits_a_mac_host_sets() {
-        let json = br#"{"memoryLimitMiB": 512, "maxDecrypts": 128, "engineHeapMiB": 64, "decryptFloorMiB": 32,
+        let json = br#"{"memoryLimitMiB": 512, "maxDecrypts": 128, "decryptFloorMiB": 32,
             "readFloorMiB": 16.0, "leafCertificates": 256, "captureRetainMiB": 1024, "captureRetainSessions": 20}"#;
         let s = Settings::parse(json);
         assert_eq!(s.memory_limit, Some(512 * MEBIBYTE));
@@ -235,7 +234,6 @@ mod tests {
                 in_flight: None,
                 decrypt_floor: Some(32 * MEBIBYTE),
                 read_floor: Some(16 * MEBIBYTE),
-                engine_heap: Some(64 * MEBIBYTE),
                 max_decrypts: Some(128),
             }
         );

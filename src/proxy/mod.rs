@@ -100,7 +100,6 @@ pub struct Stats {
     pub decrypt_failures: u64,
     /// Hosts added to the bypass table.
     pub bypassed_hosts: u64,
-    pub engine_pauses: u64,
     pub capture_sessions: u64,
     /// UDP flows open now and in all; they are not in `active_flows` and `total_flows`.
     pub udp_active: u64,
@@ -128,7 +127,6 @@ pub struct Shared {
     flows: Mutex<HashMap<u64, Slot>>,
     budget: Arc<Budget>,
     /// Bytes of host buffers the proxy holds ([`flow::HostBuffer`]).
-    lent: Arc<AtomicUsize>,
     stats: Mutex<Stats>,
     engine: Mutex<Option<Arc<Engine>>>,
     capture: Mutex<Option<Arc<CaptureSession>>>,
@@ -209,16 +207,11 @@ pub struct Authority {
     pub common_name: String,
 }
 
-/// Bytes the engine's heap holds now.
-pub type Heap = Arc<dyn Fn() -> usize + Send + Sync>;
-
 /// What tests replace.
 pub struct Options {
     /// Verifies upstream certificates; the operating system's trust store when None.
     pub verifier: Option<Arc<dyn ServerCertVerifier>>,
     pub available: Available,
-    /// Tests share one allocator across every test running at once.
-    pub heap: Heap,
     pub slot_wait: Duration,
     pub min_idle: Duration,
     pub udp_idle: Duration,
@@ -229,7 +222,6 @@ impl Default for Options {
         Options {
             verifier: None,
             available: memory::system_available(),
-            heap: Arc::new(|| crate::heap_stats().0),
             slot_wait: SLOT_WAIT,
             min_idle: MIN_IDLE,
             udp_idle: UDP_IDLE,
@@ -325,7 +317,6 @@ impl Proxy {
             failed: AtomicBool::new(false),
             flows: Mutex::new(HashMap::new()),
             budget: Budget::new(in_flight),
-            lent: Arc::new(AtomicUsize::new(0)),
             stats: Mutex::new(Stats::default()),
             engine: Mutex::new(None),
             capture: Mutex::new(None),
@@ -352,7 +343,7 @@ impl Proxy {
         shared.log(
             Level::Info,
             &format!(
-                "start limit={}{} footprint={} inFlight={} readFloor={} decryptFloor={} engineHeap={} maxDecrypts={} decrypt={} sndbuf={}",
+                "start limit={}{} footprint={} inFlight={} readFloor={} decryptFloor={} maxDecrypts={} decrypt={} sndbuf={}",
                 mib(thresholds.limit),
                 match (measured, chosen) {
                     (Some(_), _) => "",
@@ -363,7 +354,6 @@ impl Proxy {
                 kib(in_flight),
                 mib(thresholds.read_floor),
                 mib(thresholds.decrypt_floor),
-                mib(thresholds.engine_heap),
                 thresholds.max_decrypts,
                 if !settings.decrypt || hosts.is_empty() {
                     "off".to_string()
@@ -596,7 +586,6 @@ pub(crate) struct Ctx {
     authority: Option<Authority>,
     verifier: Option<Arc<dyn ServerCertVerifier>>,
     available: Available,
-    heap: Heap,
     data_directory: PathBuf,
 }
 
@@ -631,7 +620,6 @@ impl Ctx {
             authority: parts.authority,
             verifier: parts.options.verifier,
             available: parts.options.available,
-            heap: parts.options.heap,
             data_directory: parts.data_directory,
         }
     }
@@ -845,27 +833,10 @@ impl Ctx {
         }
     }
 
-    /// Holds a decrypting connection's next read while what the engine holds, its heap
-    /// and the host buffers it was lent, is over the threshold. Server data waits in the
-    /// kernel meanwhile; app data partly in the framework, which keeps accepting it.
-    pub async fn wait_for_engine_heap(&self) {
-        let limit = self.thresholds().engine_heap;
-        let mut paused = false;
-        while (self.heap)() + self.shared.lent.load(Ordering::Acquire) > limit {
-            paused = true;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if paused {
-            self.shared.stats().engine_pauses += 1;
-        }
-    }
-
-    /// What the two waits above check, without waiting: true while either would hold a
-    /// read.
+    /// What the wait above checks, without waiting: true while it would hold a read.
     pub fn reads_held(&self) -> bool {
-        let thresholds = self.thresholds();
-        (self.available)().is_some_and(|a| a < thresholds.read_floor)
-            || (self.heap)() + self.shared.lent.load(Ordering::Acquire) > thresholds.engine_heap
+        let floor = self.thresholds().read_floor;
+        (self.available)().is_some_and(|a| a < floor)
     }
 
     pub fn record_app_read(&self, flow: u64, bytes: usize) {

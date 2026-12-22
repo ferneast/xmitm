@@ -8,10 +8,11 @@ pub const MEBIBYTE: usize = 1 << 20;
 /// running iOS 27.3; a device with another limit gets every threshold scaled by the
 /// same ratio.
 pub const REFERENCE_LIMIT: usize = 15 * MEBIBYTE;
-/// Connections decrypted at once under the reference limit. An idle decrypted HTTP/1.1
-/// connection holds about 53 KiB of the engine's heap after its handshake and 90 to
-/// 100 KiB once it has carried a request, until it closes; 16 of them leave most of the
-/// 4 MiB heap threshold to data in flight (iPhone 16, iOS 27.3).
+/// Connections decrypted at once under the reference limit. Uploads bound it: a
+/// decrypted HTTP/1.1 connection sending a body holds the output of a whole host read
+/// (up to 256 KiB) until it is written, so 32 connections each sending 1 MiB peaked at
+/// 9.6 to 13.1 MiB and 24 at 11.5, against 8.6 for 16. HTTP/2 flow control bounds the
+/// rest: 32 slow readers stayed under 10.2 MiB (iPhone 16, iOS 27.3).
 const REFERENCE_DECRYPTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +26,6 @@ pub struct Thresholds {
     pub decrypt_floor: usize,
     /// Below this much headroom connections stop reading until memory comes back.
     pub read_floor: usize,
-    /// What the engine's heap may hold before decrypting connections stop reading.
-    pub engine_heap: usize,
     /// Connections decrypted at once.
     pub max_decrypts: usize,
 }
@@ -42,7 +41,6 @@ impl Thresholds {
             in_flight: scaled(2),
             decrypt_floor: scaled(4),
             read_floor: scaled(2),
-            engine_heap: scaled(4),
             max_decrypts: ((REFERENCE_DECRYPTS as f64 * ratio).round() as usize).max(1),
         }
     }
@@ -53,7 +51,6 @@ impl Thresholds {
         self.in_flight = pick(overrides.in_flight, self.in_flight);
         self.decrypt_floor = pick(overrides.decrypt_floor, self.decrypt_floor);
         self.read_floor = pick(overrides.read_floor, self.read_floor);
-        self.engine_heap = pick(overrides.engine_heap, self.engine_heap);
         self.max_decrypts = pick(overrides.max_decrypts, self.max_decrypts);
         self
     }
@@ -66,7 +63,6 @@ pub struct Overrides {
     pub in_flight: Option<usize>,
     pub decrypt_floor: Option<usize>,
     pub read_floor: Option<usize>,
-    pub engine_heap: Option<usize>,
     pub max_decrypts: Option<usize>,
 }
 
@@ -202,9 +198,9 @@ mod tests {
 
     #[test]
     fn explicit_values_replace_the_scaled_ones() {
-        let overrides = Overrides { max_decrypts: Some(64), engine_heap: Some(32 * MEBIBYTE), ..Overrides::default() };
+        let overrides = Overrides { max_decrypts: Some(64), read_floor: Some(32 * MEBIBYTE), ..Overrides::default() };
         let t = Thresholds::new(Some(256 * MEBIBYTE)).overridden(&overrides);
-        assert_eq!((t.max_decrypts, t.engine_heap), (64, 32 * MEBIBYTE));
+        assert_eq!((t.max_decrypts, t.read_floor), (64, 32 * MEBIBYTE));
         assert_eq!(t.decrypt_floor, Thresholds::new(Some(256 * MEBIBYTE)).decrypt_floor);
     }
 

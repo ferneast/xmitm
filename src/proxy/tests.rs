@@ -123,7 +123,6 @@ impl Host for FakeHost {
                                 length: n,
                                 owner: lent as *mut std::ffi::c_void,
                                 release: release_lent,
-                                counted: None,
                             }))
                         }
                         Err(_) => ReadResult::Error(-5),
@@ -249,7 +248,6 @@ impl Harness {
         let options = Options {
             verifier,
             available: Arc::new(|| None),
-            heap: Arc::new(|| 0),
             slot_wait: setup.slot_wait.unwrap_or(defaults.slot_wait),
             min_idle: setup.min_idle.unwrap_or(defaults.min_idle),
             udp_idle: setup.udp_idle.unwrap_or(defaults.udp_idle),
@@ -776,7 +774,6 @@ fn forwards_both_ways_and_closes_in_order() {
     let lent = harness.host.0.lent.load(Ordering::SeqCst);
     assert!(lent > 1);
     assert_eq!(harness.host.0.released.load(Ordering::SeqCst), lent, "every lent buffer was released once");
-    assert_eq!(harness.proxy.shared.lent.load(Ordering::SeqCst), 0, "no lent byte is still counted");
 }
 
 #[test]
@@ -2159,4 +2156,21 @@ fn stop_closes_udp_flows() {
     assert_eq!((connection.kind, connection.host.as_str(), connection.port), (super::flow::Kind::Udp, "127.0.0.1", port));
     harness.proxy.stop();
     assert_eq!(harness.closes(), vec![(1, Close::Error)]);
+}
+
+/// Every flow's task holds the whole `serve` future, so what only TLS and decrypting
+/// connections need is boxed behind it. Without the boxes it is about 42 KiB, and 8 KiB
+/// with only the decryption boxed, in debug and release builds alike; a forwarded flow
+/// needs 1 KiB of it.
+#[test]
+fn a_flow_task_holds_only_what_every_flow_needs() {
+    let size = size_of_future(super::relay::serve);
+    assert!(size <= 4 * 1024, "the serve future is {size} bytes");
+}
+
+fn size_of_future<F, Fut>(_: F) -> usize
+where
+    F: FnOnce(Arc<super::Ctx>, Destination) -> Fut,
+{
+    std::mem::size_of::<Fut>()
 }

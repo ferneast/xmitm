@@ -113,7 +113,6 @@ typedef struct {
     uint64_t bypassed_hosts; // hosts added to the bypass table
     uint64_t engine_heap;      // bytes the engine allocated and holds
     uint64_t engine_heap_peak; // since the last reset
-    uint64_t engine_pauses;
     uint64_t certificates; // leaf certificates signed
     uint64_t max_decrypts; // connections decrypted at once, at most
     uint64_t slot_waits;   // connections that waited for a decrypt slot

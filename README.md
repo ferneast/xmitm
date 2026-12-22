@@ -51,9 +51,10 @@ datagrams, each with its far end. Everything else happens in the library:
 - **A byte budget.** The proxy reads a flow only within a process-wide budget of bytes
   in memory, counted where the bytes really are: read and not yet written, or TLS
   output the host has not released yet. Capture copies wait in a queue of their own,
-  bounded in bytes. Further limits pause reads while
-  the engine's own heap, or the headroom below the process's memory limit, crosses a
-  threshold; new connections are only forwarded when headroom is low. The thresholds
+  bounded in bytes. Reads pause while the headroom below the process's memory limit
+  is under a threshold, except a decrypted connection's reads from the app, which carry
+  the acknowledgements that let data to the app go; new connections are only forwarded
+  when headroom is low. The thresholds
   are derived from the limit the system reports for the process, or from
   `memoryLimitMiB` where the system enforces none (macOS), and each can be set
   outright.
@@ -142,7 +143,6 @@ keys and values of the wrong type are ignored.
 | `memoryLimitMiB` | The memory limit thresholds are derived from where the system reports none; headroom is counted below it. Ignored where the system has a limit. | 15 MiB assumed |
 | `forwardInFlightKiB` | The byte budget. | derived from the memory limit |
 | `maxDecrypts` | Connections decrypted at once. | derived from the memory limit |
-| `engineHeapMiB` | The engine heap at which decrypted connections stop reading. | derived from the memory limit |
 | `decryptFloorMiB`, `readFloorMiB` | Headroom below which new connections are not decrypted, and reads pause. | derived from the memory limit |
 | `leafCertificates` | Leaf certificates kept signed. | 64 |
 | `sendBufferKiB` | `SO_SNDBUF` of upstream sockets. | 1024 |
