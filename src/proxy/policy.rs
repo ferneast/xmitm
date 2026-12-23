@@ -222,8 +222,7 @@ pub enum Decision {
     /// while the connection waited.
     Busy,
     LowMemory,
-    /// The capture session was stopped, or failed to write; one that reached a limit is
-    /// followed by a new one instead.
+    /// The capture session was stopped, or writing it failed.
     SessionOver,
 }
 

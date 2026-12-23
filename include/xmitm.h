@@ -119,7 +119,7 @@ typedef struct {
     uint64_t evictions;    // idle decrypted connections closed for a waiting one
     // TLS connections passed through, by reason: every slot stayed taken, memory was low,
     // the app offered no protocol the proxy relays, the host is in the bypass table for
-    // pinning, the capture session ended for good.
+    // pinning, writing the capture session failed.
     uint64_t passed_busy;
     uint64_t passed_low_memory;
     uint64_t passed_unsupported;
@@ -180,7 +180,8 @@ int32_t xmitm_ca_generate(const char *common_name, uint8_t *key_out, size_t key_
 XmitmProxy *xmitm_proxy_start(const XmitmHost *host, const uint8_t *config, size_t config_length,
                               const char *data_directory, const uint8_t *ca_key, size_t ca_key_length,
                               const char *ca_common_name);
-// Reads rules.json and bypassed.json again; applies to new connections.
+// Reads rules.json and bypassed.json again. How long captures are kept applies at once,
+// the rest to new connections.
 void xmitm_proxy_reload(XmitmProxy *proxy);
 // Turns decryption on (1) or off (0) for new connections, in place of the config's
 // `decrypt`. Off, connections are forwarded without being read.

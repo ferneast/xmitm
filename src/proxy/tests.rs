@@ -742,11 +742,11 @@ fn assert_phase_marks(record: &Value, ordered: bool) {
 }
 
 fn records(directory: &Path) -> Vec<Value> {
-    std::fs::read_to_string(directory.join("index.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(directory.join("index")).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    let lines = files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default());
+    lines.flat_map(|text| text.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()).collect()
 }
 
 // MARK: - Tests
@@ -1287,33 +1287,44 @@ fn a_busy_connection_keeps_its_slot_and_the_next_is_passed_through_and_recorded(
 }
 
 #[test]
-fn a_capture_session_at_its_limit_is_followed_by_a_new_one() {
+fn one_session_keeps_its_last_while_and_the_rules_file_sets_how_long() {
     let ca = new_ca();
     let upstream = origin_ca();
     let port = https_origin(&upstream, ORIGIN_CN);
     let harness = Harness::start(
-        "renew",
+        "window",
         Setup {
-            config: serde_json::json!({ "decryptHosts": [HOST], "captureRequests": 1 }),
+            config: serde_json::json!({ "decryptHosts": [HOST], "captureSeconds": 3600 }),
             authority: Some(authority(&ca)),
             upstream_ca: Some(upstream),
             ..Setup::default()
         },
     );
-    for (i, body) in [b"first".as_slice(), b"second"].into_iter().enumerate() {
+    let session = || std::fs::read_dir(harness.directory.join("Capture")).unwrap().next().unwrap().unwrap().path();
+    let exchange = |body: &[u8]| {
         let exchange = https_request(harness.open(None, port), &ca, body).unwrap();
         assert!(exchange.response.ends_with(&answer_for(body)));
-        harness.wait_for_closes(i + 1);
-    }
+    };
+    exchange(b"first");
+    wait_until(|| records(&session()).len() == 1);
+    std::fs::write(harness.directory.join("rules.json"), br#"{"captureSeconds": 2}"#).unwrap();
+    harness.proxy.reload();
+    wait_until(|| records(&session()).is_empty());
+    std::fs::write(harness.directory.join("rules.json"), br#"{"captureSeconds": 600}"#).unwrap();
+    harness.proxy.reload();
+    exchange(b"second");
     let stats = harness.stats();
-    assert_eq!((stats.decrypted, stats.passed_session_over, stats.capture_sessions), (2, 0, 2));
-    let sessions = harness.capture_directories();
-    assert_eq!(sessions.len(), 2);
-    let summary = |d: &Path| -> Value { serde_json::from_slice(&std::fs::read(d.join("session.json")).unwrap()).unwrap() };
-    assert_eq!(summary(&sessions[0])["endReason"], "requests");
-    assert_eq!(summary(&sessions[1])["endReason"], "requests");
-    assert_eq!(records(&sessions[0]).len(), 1);
-    assert_eq!(records(&sessions[1]).len(), 1);
+    assert_eq!((stats.decrypted, stats.passed_session_over, stats.capture_sessions), (2, 0, 1));
+    let directory = harness.capture_directory();
+    let records = records(&directory);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let messages = std::fs::read_dir(&directory).unwrap().filter(|e| {
+        let name = e.as_ref().unwrap().file_name();
+        name.to_string_lossy().ends_with(".request") || name.to_string_lossy().ends_with(".response")
+    });
+    assert_eq!(messages.count(), 2, "the first exchange's messages went with its record");
+    let summary: Value = serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap()).unwrap();
+    assert_eq!(summary["endReason"], "stopped");
 }
 
 fn origin_ca_copy(ca: &Ca) -> Ca {

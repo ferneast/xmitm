@@ -1,24 +1,27 @@
-//! Capture sessions: what decrypted connections carried, written to a directory the
+//! The capture session: what decrypted connections carried, written to a directory the
 //! host's app reads.
 //!
-//! A session's directory holds `session.json`, `index.jsonl` (one record per line, for a
-//! request and its response) and the message files beside them: `<id>.request` and
-//! `<id>.response`, each the message head followed by its body as transferred (transfer
-//! coding removed, content coding kept). Connections hand pieces over without waiting;
-//! one thread writes them in order, and what would push its queue past `QUEUE_LIMIT` is
-//! refused, so a slow disk truncates a body instead of holding a connection back.
+//! A proxy writes one session, from its start to its stop. The session's directory holds
+//! `session.json`, the index files in `index/` (one record per line, for a request and its
+//! response) and the message files: `<id>.request` and `<id>.response`, each the message
+//! head followed by its body as transferred (transfer coding removed, content coding kept).
+//! Connections hand pieces over without waiting; one thread writes them in order, and what
+//! would push its queue past `QUEUE_LIMIT` is refused, so a slow disk truncates a body
+//! instead of holding a connection back.
 //!
-//! A session ends at its first limit; the proxy then starts another for the next
-//! connection it decrypts. Each new session's writer first deletes the oldest ended
-//! sessions beyond the `Retention`.
+//! The session keeps the records of its last while, the window. The index is cut into
+//! segments of about a minute, and once a segment's newest record is older than the window,
+//! the segment goes with its records' messages: nothing is rewritten, and nothing is held
+//! in memory for each record. The oldest ended sessions, then the oldest segments, also go
+//! when the capture directory outgrows its `Retention`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,25 +31,21 @@ use crate::http1::{Event, EventKind};
 use crate::proxy::host::Level;
 
 pub const QUEUE_LIMIT: usize = 1 << 20;
-const INDEX_FILE: &str = "index.jsonl";
+/// What is recorded of one message's body. One long download would otherwise push out
+/// everything else the session holds.
+pub const BODY_LIMIT: u64 = 100 << 20;
+/// How long a session keeps a record, unless the host says otherwise.
+pub const DEFAULT_WINDOW: Duration = Duration::from_secs(1800);
+const INDEX_DIRECTORY: &str = "index";
 const SUMMARY_FILE: &str = "session.json";
+/// How long one index file takes new records, and so how much later than the window a
+/// record may go.
+const SEGMENT_AGE: Duration = Duration::from_secs(60);
+/// An index file also ends once its records hold this part of the retention's bytes, so
+/// that making room does not delete much more than is needed.
+const SEGMENTS_IN_RETENTION: u64 = 20;
 
 pub type Logger = Arc<dyn Fn(Level, &str) + Send + Sync>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub seconds: u64,
-    pub requests: u64,
-    pub bytes: u64,
-}
-
-/// Decrypting every connection of an app while it is used: one cold start alone can
-/// make a hundred requests.
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits { seconds: 1800, requests: 5000, bytes: 200 << 20 }
-    }
-}
 
 /// What the capture directory keeps, the session being written included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,9 +66,6 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndReason {
-    Duration,
-    Requests,
-    Bytes,
     Stopped,
     WriteFailed,
 }
@@ -77,9 +73,6 @@ pub enum EndReason {
 impl EndReason {
     fn name(self) -> &'static str {
         match self {
-            EndReason::Duration => "duration",
-            EndReason::Requests => "requests",
-            EndReason::Bytes => "bytes",
             EndReason::Stopped => "stopped",
             EndReason::WriteFailed => "writeFailed",
         }
@@ -89,24 +82,27 @@ impl EndReason {
 enum Item {
     Append { file: String, data: Vec<u8> },
     Record(Value),
-    End(EndReason, SystemTime),
+    Window(Duration),
+    End(EndReason),
 }
 
 #[derive(Default)]
 struct State {
     queued: usize,
+    /// What the session holds, queued pieces included.
     bytes: u64,
-    /// Exchange records: connection records do not count toward the request limit.
-    records: u64,
     ended: Option<EndReason>,
-    /// Keys `note_once` has seen.
-    noted: HashSet<String>,
+    /// Keys `note_once` has seen, and when.
+    noted: HashMap<String, SystemTime>,
+}
+
+fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct CaptureSession {
     pub id: String,
-    limits: Limits,
-    deadline: Instant,
+    byte_limit: u64,
     state: Arc<Mutex<State>>,
     sender: Mutex<Option<mpsc::Sender<Item>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
@@ -117,53 +113,34 @@ impl CaptureSession {
     /// None when the session's directory cannot be created.
     pub fn start(
         root: &Path,
-        limits: Limits,
+        window: Duration,
         retention: Retention,
         notification: Option<String>,
         log: Logger,
     ) -> Option<Arc<CaptureSession>> {
-        let now = SystemTime::now();
-        // 2026-12-20T153000Z-41023: sorts by start time, and stays a valid file name.
-        let id = format!("{}-{}", compact_stamp(now), random_u16());
-        log(
-            Level::Info,
-            &format!("capture session {id} limits={}s/{} requests/{}MiB", limits.seconds, limits.requests, limits.bytes >> 20),
-        );
-        let directory = root.join(&id);
-        let summary = Summary { id: id.clone(), started_at: now, ended_at: None, end_reason: None, limits };
-        let created = std::fs::create_dir_all(&directory).and_then(|_| write_atomic(&directory, SUMMARY_FILE, &summary.json()));
-        if let Err(e) = created {
-            log(Level::Error, &format!("capture session not created: {e}"));
-            return None;
-        }
         let state = Arc::new(Mutex::new(State::default()));
-        let (sender, receiver) = mpsc::channel();
         let notification = notification.and_then(|n| CString::new(n).ok());
-        let writer = {
-            let state = state.clone();
-            let log = log.clone();
-            let root = root.to_path_buf();
-            std::thread::Builder::new()
-                .name("xmitm-capture".into())
-                .spawn(move || {
-                    prune(&root, &summary.id, retention, &log);
-                    write_items(receiver, directory, summary, state, notification, log)
-                })
-                .ok()?
+        let writer = match Writer::new(root, window, retention, state.clone(), notification, log.clone(), SystemTime::now())
+        {
+            Ok(writer) => writer,
+            Err(e) => {
+                log(Level::Error, &format!("capture session not created: {e}"));
+                return None;
+            }
         };
+        let id = writer.summary.id.clone();
+        log(Level::Info, &format!("capture session {id} window={}s", window.as_secs()));
+        let (sender, receiver) = mpsc::channel();
+        let thread =
+            std::thread::Builder::new().name("xmitm-capture".into()).spawn(move || writer.run(receiver)).ok()?;
         Some(Arc::new(CaptureSession {
             id,
-            limits,
-            deadline: Instant::now() + Duration::from_secs(limits.seconds),
+            byte_limit: retention.bytes,
             state,
             sender: Mutex::new(Some(sender)),
-            writer: Mutex::new(Some(writer)),
+            writer: Mutex::new(Some(thread)),
             log,
         }))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn send(&self, item: Item) {
@@ -172,105 +149,63 @@ impl CaptureSession {
         }
     }
 
-    /// Ended at a limit, so a new session can take over; not when stopped or when
-    /// writing failed.
-    pub fn is_renewable(&self) -> bool {
-        !self.is_active() && matches!(self.lock().ended, Some(EndReason::Duration | EndReason::Requests | EndReason::Bytes))
+    /// Keeps records for `window` from now on; a shorter one deletes what it leaves out.
+    pub fn set_window(&self, window: Duration) {
+        self.send(Item::Window(window));
     }
 
-    /// True the first time `key` is noted in this session.
+    /// True the first time `key` is noted, and again once what was recorded then is gone.
     pub fn note_once(&self, key: &str) -> bool {
-        self.lock().noted.insert(key.to_string())
-    }
-
-    /// False once a limit was reached; the first call to notice the deadline ends it.
-    pub fn is_active(&self) -> bool {
-        if self.lock().ended.is_some() {
+        let mut state = locked(&self.state);
+        if state.noted.contains_key(key) {
             return false;
         }
-        if Instant::now() >= self.deadline {
-            self.end(EndReason::Duration);
-            return false;
-        }
+        state.noted.insert(key.to_string(), SystemTime::now());
         true
     }
 
-    /// False when refused: a body piece that would overfill the queue or the session, or
-    /// anything after the session was stopped.
+    /// False once the session was stopped or writing it failed.
+    pub fn is_active(&self) -> bool {
+        locked(&self.state).ended.is_none()
+    }
+
+    /// False when refused: a body piece that would overfill the queue or the disk space,
+    /// or anything after the session ended.
     pub fn offer(&self, action: Action) -> bool {
         match action {
             Action::Append { file, data, .. } => {
-                let (accepted, ends) = {
-                    let mut state = self.lock();
-                    if state.ended.is_some() {
-                        (false, None)
-                    } else if state.bytes + data.len() as u64 > self.limits.bytes {
-                        (false, Some(EndReason::Bytes))
-                    } else if state.queued + data.len() > QUEUE_LIMIT {
-                        (false, None)
-                    } else {
-                        state.queued += data.len();
-                        state.bytes += data.len() as u64;
-                        (true, None)
+                {
+                    let mut state = locked(&self.state);
+                    // The writer makes room once a piece takes the session past its limit;
+                    // it is behind by as much as the queue holds.
+                    let full = state.bytes + data.len() as u64 > self.byte_limit + QUEUE_LIMIT as u64;
+                    if state.ended.is_some() || full || state.queued + data.len() > QUEUE_LIMIT {
+                        return false;
                     }
-                };
-                if let Some(reason) = ends {
-                    self.end(reason);
+                    state.queued += data.len();
+                    state.bytes += data.len() as u64;
                 }
-                if accepted {
-                    self.send(Item::Append { file, data });
-                }
-                accepted
+                self.send(Item::Append { file, data });
+                true
             }
             Action::Record(record) => {
-                let (accepted, ends) = {
-                    let mut state = self.lock();
-                    if matches!(state.ended, Some(EndReason::Stopped | EndReason::WriteFailed)) {
-                        (false, false)
-                    } else if record.is_connection_record() {
-                        (true, false)
-                    } else {
-                        state.records += 1;
-                        (true, state.ended.is_none() && state.records >= self.limits.requests)
-                    }
-                };
-                if accepted {
-                    self.send(Item::Record(record.json()));
+                if !self.is_active() {
+                    return false;
                 }
-                if ends {
-                    self.end(EndReason::Requests);
-                }
-                accepted
-            }
-        }
-    }
-
-    /// Only the first reason counts; stopping still closes a session a limit ended.
-    pub fn end(&self, reason: EndReason) {
-        let first = {
-            let mut state = self.lock();
-            if state.ended.is_none() {
-                state.ended = Some(reason);
+                self.send(Item::Record(record.json()));
                 true
-            } else {
-                if reason == EndReason::Stopped {
-                    state.ended = Some(EndReason::Stopped);
-                }
-                false
             }
-        };
-        if first {
-            (self.log)(Level::Info, &format!("capture session {} ended: {}", self.id, reason.name()));
-            self.send(Item::End(reason, SystemTime::now()));
-        }
-        if reason == EndReason::Stopped {
-            self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 
     /// Stops the session and waits up to `limit` for its writer to finish.
     pub fn stop(&self, limit: Duration) {
-        self.end(EndReason::Stopped);
+        let first = locked(&self.state).ended.replace(EndReason::Stopped).is_none();
+        if first {
+            (self.log)(Level::Info, &format!("capture session {} ended: {}", self.id, EndReason::Stopped.name()));
+            self.send(Item::End(EndReason::Stopped));
+        }
+        self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(writer) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let deadline = Instant::now() + limit;
         while !writer.is_finished() && Instant::now() < deadline {
@@ -287,7 +222,6 @@ struct Summary {
     started_at: SystemTime,
     ended_at: Option<SystemTime>,
     end_reason: Option<EndReason>,
-    limits: Limits,
 }
 
 impl Summary {
@@ -301,121 +235,286 @@ impl Summary {
         if let Some(reason) = self.end_reason {
             map.insert("endReason".into(), json!(reason.name()));
         }
-        map.insert(
-            "limits".into(),
-            json!({ "bytes": self.limits.bytes, "requests": self.limits.requests, "seconds": self.limits.seconds }),
-        );
         Value::Object(map)
     }
 }
 
-fn write_items(
-    receiver: mpsc::Receiver<Item>,
+/// An index file, and the messages of its records.
+struct Segment {
+    path: PathBuf,
+    started: SystemTime,
+    /// When its newest record was written.
+    newest: SystemTime,
+    bytes: u64,
+}
+
+/// A message file an open exchange still appends to.
+struct MessageFile {
+    file: File,
+    bytes: u64,
+}
+
+/// The session's files. Runs on a thread of its own; `now` is passed in for the tests.
+struct Writer {
+    root: PathBuf,
     directory: PathBuf,
-    mut summary: Summary,
+    summary: Summary,
+    window: Duration,
+    retention: Retention,
     state: Arc<Mutex<State>>,
     notification: Option<CString>,
     log: Logger,
-) {
-    let mut files: HashMap<String, File> = HashMap::new();
-    let mut index: Option<File> = None;
-    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
-    for item in receiver {
-        let result: std::io::Result<()> = (|| {
-            match item {
-                Item::Append { file, data } => {
-                    let written = (|| {
-                        if !files.contains_key(&file) {
-                            files.insert(file.clone(), open_for_appending(&directory.join(&file))?);
-                        }
-                        files.get_mut(&file).map_or(Ok(()), |f| f.write_all(&data))
-                    })();
-                    lock().queued -= data.len();
-                    written?;
-                }
-                Item::Record(record) => {
-                    if index.is_none() {
-                        index = Some(open_for_appending(&directory.join(INDEX_FILE))?);
-                    }
-                    let mut line = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
-                    line.push(b'\n');
-                    if let Some(index) = index.as_mut() {
-                        index.write_all(&line)?;
-                    }
-                    if let Some(id) = record.get("id").and_then(Value::as_str) {
-                        files.remove(&format!("{id}.request"));
-                        files.remove(&format!("{id}.response"));
-                    }
-                    post(&notification);
-                }
-                Item::End(reason, at) => {
-                    summary.ended_at = Some(at);
-                    summary.end_reason = Some(reason);
-                    write_atomic(&directory, SUMMARY_FILE, &summary.json())?;
-                    post(&notification);
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            log(Level::Error, &format!("capture write failed: {e}"));
-            let first = {
-                let mut state = lock();
-                let first = state.ended.is_none();
-                if first {
-                    state.ended = Some(EndReason::WriteFailed);
-                }
-                first
-            };
-            if first {
-                summary.ended_at = Some(SystemTime::now());
-                summary.end_reason = Some(EndReason::WriteFailed);
-                let _ = write_atomic(&directory, SUMMARY_FILE, &summary.json());
-            }
-        }
-    }
+    messages: HashMap<String, MessageFile>,
+    /// Oldest first; the last one takes the new records.
+    segments: VecDeque<Segment>,
+    /// The last segment's file.
+    index: Option<File>,
+    segments_made: u32,
+    /// What the other sessions under `root` hold.
+    others: u64,
 }
 
-/// Deletes the oldest ended sessions under `root` until what is left fits `retention`.
-/// Session ids begin with their start time, so their names sort oldest first; `current`
-/// and anything named after it stay.
-fn prune(root: &Path, current: &str, retention: Retention, log: &Logger) {
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    let mut sessions: Vec<(String, PathBuf, u64)> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .map(|(name, path)| {
-            let size = directory_size(&path);
-            (name, path, size)
+impl Writer {
+    fn new(
+        root: &Path,
+        window: Duration,
+        retention: Retention,
+        state: Arc<Mutex<State>>,
+        notification: Option<CString>,
+        log: Logger,
+        now: SystemTime,
+    ) -> std::io::Result<Writer> {
+        // 2026-12-20T153000Z-41023: sorts by start time, and stays a valid file name.
+        let id = format!("{}-{}", compact_stamp(now), random_u16());
+        let directory = root.join(&id);
+        let summary = Summary { id, started_at: now, ended_at: None, end_reason: None };
+        std::fs::create_dir_all(directory.join(INDEX_DIRECTORY))?;
+        write_atomic(&directory, SUMMARY_FILE, &summary.json())?;
+        Ok(Writer {
+            root: root.to_path_buf(),
+            directory,
+            summary,
+            window,
+            retention,
+            state,
+            notification,
+            log,
+            messages: HashMap::new(),
+            segments: VecDeque::new(),
+            index: None,
+            segments_made: 0,
+            others: 0,
         })
-        .collect();
-    sessions.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut total: u64 = sessions.iter().map(|s| s.2).sum();
-    let mut count = sessions.len();
-    let mut removed = 0;
-    for (name, path, size) in sessions {
-        if total <= retention.bytes && count <= retention.sessions {
-            break;
-        }
-        if name.as_str() >= current || !has_ended(&path) {
-            continue;
-        }
-        if std::fs::remove_dir_all(&path).is_ok() {
-            total -= size;
-            count -= 1;
-            removed += 1;
+    }
+
+    fn run(mut self, receiver: mpsc::Receiver<Item>) {
+        self.prune_others();
+        loop {
+            let item = match self.time_to_next_deletion(SystemTime::now()) {
+                Some(wait) => match receiver.recv_timeout(wait) {
+                    Ok(item) => Some(item),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match receiver.recv() {
+                    Ok(item) => Some(item),
+                    Err(_) => break,
+                },
+            };
+            let now = SystemTime::now();
+            if let Some(item) = item {
+                if let Err(e) = self.write(item, now) {
+                    self.fail(e, now);
+                }
+            }
+            self.delete_old(now);
         }
     }
-    if removed > 0 {
-        log(Level::Info, &format!("capture: removed {removed} old sessions, {count} left, {}MiB", total >> 20));
+
+    /// None while there is nothing to wait for.
+    fn time_to_next_deletion(&self, now: SystemTime) -> Option<Duration> {
+        if self.summary.ended_at.is_some() {
+            return None;
+        }
+        let due = self.segments.front()?.newest + self.window;
+        Some(due.duration_since(now).unwrap_or_default().max(Duration::from_secs(1)))
+    }
+
+    fn write(&mut self, item: Item, now: SystemTime) -> std::io::Result<()> {
+        match item {
+            Item::Append { file, data } => {
+                locked(&self.state).queued -= data.len();
+                if !self.messages.contains_key(&file) {
+                    let opened = open_for_appending(&self.directory.join(&file))?;
+                    self.messages.insert(file.clone(), MessageFile { file: opened, bytes: 0 });
+                }
+                if let Some(message) = self.messages.get_mut(&file) {
+                    message.file.write_all(&data)?;
+                    message.bytes += data.len() as u64;
+                }
+            }
+            Item::Record(record) => {
+                self.write_record(&record, now)?;
+                post(&self.notification);
+            }
+            Item::Window(window) => {
+                if window != self.window {
+                    self.window = window;
+                    (self.log)(Level::Info, &format!("capture window={}s", window.as_secs()));
+                }
+            }
+            Item::End(reason) => {
+                self.delete_old(now);
+                self.end(reason, now)?;
+                post(&self.notification);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_record(&mut self, record: &Value, now: SystemTime) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        let segment_limit = self.retention.bytes / SEGMENTS_IN_RETENTION;
+        let takes_more = self.segments.back().is_some_and(|s| {
+            s.bytes < segment_limit && now.duration_since(s.started).is_ok_and(|age| age < SEGMENT_AGE)
+        });
+        if !takes_more {
+            self.segments_made += 1;
+            let path = self.directory.join(INDEX_DIRECTORY).join(format!("{:06}.jsonl", self.segments_made));
+            self.index = Some(open_for_appending(&path)?);
+            self.segments.push_back(Segment { path, started: now, newest: now, bytes: 0 });
+        }
+        if let Some(index) = self.index.as_mut() {
+            index.write_all(&line)?;
+        }
+        locked(&self.state).bytes += line.len() as u64;
+        let messages: u64 =
+            message_names(record).into_iter().flatten().filter_map(|n| self.messages.remove(&n)).map(|m| m.bytes).sum();
+        if let Some(segment) = self.segments.back_mut() {
+            segment.newest = now;
+            segment.bytes += line.len() as u64 + messages;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, reason: EndReason, now: SystemTime) -> std::io::Result<()> {
+        self.summary.ended_at = Some(now);
+        self.summary.end_reason = Some(reason);
+        write_atomic(&self.directory, SUMMARY_FILE, &self.summary.json())
+    }
+
+    fn fail(&mut self, error: std::io::Error, now: SystemTime) {
+        (self.log)(Level::Error, &format!("capture write failed: {error}"));
+        locked(&self.state).ended.get_or_insert(EndReason::WriteFailed);
+        if self.summary.ended_at.is_none() {
+            let _ = self.end(EndReason::WriteFailed, now);
+        }
+    }
+
+    /// Deletes the segments past the window, then what the retention has no room for. An
+    /// ended session stays as it is.
+    fn delete_old(&mut self, now: SystemTime) {
+        if self.summary.ended_at.is_some() {
+            return;
+        }
+        let before = self.segments.len();
+        while self
+            .segments
+            .front()
+            .is_some_and(|s| now.duration_since(s.newest).is_ok_and(|age| age >= self.window))
+        {
+            self.delete_oldest_segment();
+        }
+        if self.is_over_retention() && self.others > 0 {
+            self.prune_others();
+        }
+        while self.is_over_retention() && !self.segments.is_empty() {
+            self.delete_oldest_segment();
+        }
+        if self.segments.len() < before {
+            (self.log)(Level::Debug, &format!("capture: deleted {} old index files", before - self.segments.len()));
+            post(&self.notification);
+        }
+    }
+
+    fn is_over_retention(&self) -> bool {
+        locked(&self.state).bytes + self.others > self.retention.bytes
+    }
+
+    fn delete_oldest_segment(&mut self) {
+        let Some(segment) = self.segments.pop_front() else { return };
+        if self.segments.is_empty() {
+            self.index = None;
+        }
+        // The index goes first, so that its reader does not list what is being deleted.
+        let index = File::open(&segment.path);
+        let _ = std::fs::remove_file(&segment.path);
+        if let Ok(index) = index {
+            for line in BufReader::new(index).lines().map_while(Result::ok) {
+                let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
+                for name in message_names(&record).into_iter().flatten() {
+                    let _ = std::fs::remove_file(self.directory.join(name));
+                }
+            }
+        }
+        let mut state = locked(&self.state);
+        state.bytes = state.bytes.saturating_sub(segment.bytes);
+        state.noted.retain(|_, at| *at > segment.newest);
+    }
+
+    /// Deletes the oldest ended sessions under `root` until everything fits the retention.
+    /// Session ids begin with their start time, so their names sort oldest first; this
+    /// session and anything named after it stay.
+    fn prune_others(&mut self) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else { return };
+        let mut sessions: Vec<(String, PathBuf, u64)> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(name, _)| *name != self.summary.id)
+            .map(|(name, path)| {
+                let size = measure(&path).0;
+                (name, path, size)
+            })
+            .collect();
+        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        self.others = sessions.iter().map(|s| s.2).sum();
+        let mut count = sessions.len() + 1;
+        let mut removed = 0;
+        for (name, path, size) in sessions {
+            if !self.is_over_retention() && count <= self.retention.sessions {
+                break;
+            }
+            if name > self.summary.id || !has_ended(&path) {
+                continue;
+            }
+            if std::fs::remove_dir_all(&path).is_ok() {
+                self.others -= size;
+                count -= 1;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let message = format!("capture: removed {removed} old sessions, {count} left, {}MiB", self.others >> 20);
+            (self.log)(Level::Info, &message);
+        }
     }
 }
 
-fn directory_size(path: &Path) -> u64 {
-    std::fs::read_dir(path)
-        .map(|entries| entries.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
-        .unwrap_or(0)
+/// The message files of an index record; a connection's record has none.
+fn message_names(record: &Value) -> Option<[String; 2]> {
+    let id = record.get("id").and_then(Value::as_str)?;
+    Some([format!("{id}.request"), format!("{id}.response")])
+}
+
+/// The bytes of every file under `path`, and when the newest was written.
+fn measure(path: &Path) -> (u64, Option<SystemTime>) {
+    let Ok(entries) = std::fs::read_dir(path) else { return (0, None) };
+    entries.flatten().filter_map(|e| Some((e.path(), e.metadata().ok()?))).fold((0, None), |(bytes, newest), (path, m)| {
+        let (size, written) = if m.is_dir() { measure(&path) } else { (m.len(), m.modified().ok()) };
+        (bytes + size, newest.max(written))
+    })
 }
 
 /// Its summary has an end, or nothing in it changed for `ABANDONED_AFTER`.
@@ -424,11 +523,7 @@ fn has_ended(path: &Path) -> bool {
     if summary.as_ref().is_some_and(|s| s.get("endedAt").is_some()) {
         return true;
     }
-    let newest = std::fs::read_dir(path)
-        .map(|entries| entries.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max())
-        .ok()
-        .flatten();
-    newest.is_none_or(|t| t.elapsed().is_ok_and(|age| age >= ABANDONED_AFTER))
+    measure(path).1.is_none_or(|t| t.elapsed().is_ok_and(|age| age >= ABANDONED_AFTER))
 }
 
 fn open_for_appending(path: &Path) -> std::io::Result<File> {
@@ -442,7 +537,7 @@ fn write_atomic(directory: &Path, name: &str, value: &Value) -> std::io::Result<
     std::fs::rename(&temporary, directory.join(name))
 }
 
-/// Tells the app the index grew (a Darwin notification, which CFNotificationCenter's
+/// Tells the app the index changed (a Darwin notification, which CFNotificationCenter's
 /// Darwin center delivers).
 fn post(name: &Option<CString>) {
     extern "C" {
@@ -455,7 +550,7 @@ fn post(name: &Option<CString>) {
 
 // MARK: - Records
 
-/// One line of `index.jsonl`: a request and its response, or a connection.
+/// One line of an index file: a request and its response, or a connection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub id: String,
@@ -490,7 +585,7 @@ pub struct Record {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flag {
-    /// Part of a body was dropped because writing could not keep up.
+    /// Part of a body was dropped: it passed `BODY_LIMIT`, or writing could not keep up.
     Truncated,
     /// The connection switched protocols after this exchange (WebSocket, CONNECT).
     Upgraded,
@@ -548,11 +643,6 @@ impl Flag {
             Flag::Quic => "quic",
         }
     }
-
-    /// Marks a record of the connection itself rather than of an exchange.
-    fn is_connection(self) -> bool {
-        !matches!(self, Flag::Truncated | Flag::Upgraded | Flag::Incomplete)
-    }
 }
 
 impl Record {
@@ -596,10 +686,6 @@ impl Record {
         }
         map.insert("flags".into(), Value::Array(self.flags.iter().map(|f| json!(f.name())).collect()));
         Value::Object(map)
-    }
-
-    pub fn is_connection_record(&self) -> bool {
-        self.flags.iter().any(|f| f.is_connection())
     }
 
     fn finish(&mut self, now: SystemTime) {
@@ -654,8 +740,7 @@ pub struct Assembler {
     pub protocol: String,
     pub app_key_exchange: Option<String>,
     pub upstream_key_exchange: Option<String>,
-    /// False once the capture session is over: exchanges already open are still
-    /// recorded, new ones are not.
+    /// False once the capture session is over, so that nothing more is gathered for it.
     pub accepts_new_exchanges: bool,
     open: HashMap<u64, Open>,
 }
@@ -758,13 +843,17 @@ impl Assembler {
     fn append(&mut self, sequence: u64, data: Vec<u8>, request: bool) -> Vec<Action> {
         let Some(entry) = self.open.get_mut(&sequence) else { return Vec::new() };
         let id = entry.record.id.clone();
-        if request {
-            entry.record.request_body_bytes += data.len() as u64;
-            vec![Action::Append { record_id: id.clone(), file: format!("{id}.request"), data }]
+        let (total, file) = if request {
+            (&mut entry.record.request_body_bytes, format!("{id}.request"))
         } else {
-            entry.record.response_body_bytes += data.len() as u64;
-            vec![Action::Append { record_id: id.clone(), file: format!("{id}.response"), data }]
+            (&mut entry.record.response_body_bytes, format!("{id}.response"))
+        };
+        *total += data.len() as u64;
+        if *total > BODY_LIMIT {
+            self.mark_truncated(&id);
+            return Vec::new();
         }
+        vec![Action::Append { record_id: id, file, data }]
     }
 
     /// `host`, with the port when it is not the scheme's default.
@@ -1022,69 +1111,225 @@ mod tests {
         assert!(a.consume(event(EventKind::ResponseEnd, 0, 0, b""), at(0)).is_empty());
     }
 
+    fn quiet() -> Logger {
+        Arc::new(|_, _| {})
+    }
+
+    fn piece(id: &str, data: Vec<u8>) -> Action {
+        Action::Append { record_id: id.into(), file: format!("{id}.response"), data }
+    }
+
+    fn seconds(s: u64) -> SystemTime {
+        at(s * 1000)
+    }
+
+    /// A writer whose clock the test moves, started at `seconds(0)`.
+    fn writer(root: &Path, window: u64, retention: Retention) -> Writer {
+        let state = Arc::new(Mutex::new(State::default()));
+        Writer::new(root, Duration::from_secs(window), retention, state, None, quiet(), seconds(0)).unwrap()
+    }
+
+    fn append(writer: &mut Writer, id: &str, size: usize, now: SystemTime) {
+        {
+            let mut state = locked(&writer.state);
+            state.queued += size;
+            state.bytes += size as u64;
+        }
+        writer.write(Item::Append { file: format!("{id}.response"), data: vec![0; size] }, now).unwrap();
+    }
+
+    /// An exchange that ends at `now` with a response of `size` bytes.
+    fn exchange(writer: &mut Writer, id: &str, size: usize, now: SystemTime) {
+        append(writer, id, size, now);
+        writer.write(Item::Record(json!({ "id": id })), now).unwrap();
+        writer.delete_old(now);
+    }
+
+    /// The ids in the session's index, oldest first, and the message files there are.
+    fn contents(directory: &Path) -> (Vec<String>, Vec<String>) {
+        let names = |path: &Path| -> Vec<String> {
+            let mut names: Vec<String> =
+                std::fs::read_dir(path).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let index = directory.join(INDEX_DIRECTORY);
+        let ids = names(&index)
+            .iter()
+            .flat_map(|n| std::fs::read_to_string(index.join(n)).unwrap().lines().map(str::to_string).collect::<Vec<_>>())
+            .map(|l| serde_json::from_str::<Value>(&l).unwrap()["id"].as_str().unwrap().to_string())
+            .collect();
+        (ids, names(directory).into_iter().filter(|n| n.ends_with(".request") || n.ends_with(".response")).collect())
+    }
+
+    fn sessions_in(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn add_session(root: &Path, name: &str, ended: bool, size: usize) {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        let summary = if ended { json!({"id": name, "endedAt": "x"}) } else { json!({"id": name}) };
+        std::fs::write(directory.join(SUMMARY_FILE), summary.to_string()).unwrap();
+        std::fs::write(directory.join("1-0.response"), vec![0u8; size]).unwrap();
+    }
+
     #[test]
-    fn a_session_writes_its_files_and_ends_at_the_request_limit() {
-        let root = scratch_root("a_session_writes_its_files_and_ends_at_the_request_limit");
-        let limits = Limits { seconds: 60, requests: 1, bytes: 1 << 20 };
-        let log: Logger = Arc::new(|_, _| {});
-        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
-        assert!(session.offer(Action::Append { record_id: "1-0".into(), file: "1-0.request".into(), data: b"GET".to_vec() }));
+    fn a_session_writes_its_files_and_ends_when_stopped() {
+        let root = scratch_root("a_session_writes_its_files_and_ends_when_stopped");
+        let session = CaptureSession::start(&root, DEFAULT_WINDOW, Retention::default(), None, quiet()).unwrap();
+        assert!(session.offer(piece("1-0", b"HTTP".to_vec())));
         let mut a = Assembler::new(1, "s.test".into());
         a.consume(event(EventKind::RequestHead, 0, 0, b"GET / HTTP/1.1\r\n\r\n"), at(0));
         let Some(Action::Record(record)) = a.finish(at(1)).into_iter().next() else { panic!() };
-        assert!(session.offer(Action::Record(record)));
-        assert!(!session.is_active(), "one request was the limit");
-        assert!(!session.offer(Action::Append { record_id: "x".into(), file: "x".into(), data: vec![1] }));
+        assert!(session.offer(Action::Record(record.clone())));
+        assert!(session.is_active());
         session.stop(Duration::from_secs(2));
-        let directory = root.join(&session.id);
-        assert_eq!(std::fs::read(directory.join("1-0.request")).unwrap(), b"GET");
-        let index = std::fs::read_to_string(directory.join(INDEX_FILE)).unwrap();
-        assert_eq!(index.lines().count(), 1);
-        let summary: Value = serde_json::from_slice(&std::fs::read(directory.join(SUMMARY_FILE)).unwrap()).unwrap();
-        assert_eq!(summary["endReason"], "requests");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn body_pieces_past_the_byte_limit_are_refused() {
-        let root = scratch_root("body_pieces_past_the_byte_limit_are_refused");
-        let limits = Limits { seconds: 60, requests: 10, bytes: 4 };
-        let log: Logger = Arc::new(|_, _| {});
-        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
-        let piece = |data: &[u8]| Action::Append { record_id: "1-0".into(), file: "1-0.response".into(), data: data.to_vec() };
-        assert!(session.offer(piece(b"abc")));
-        assert!(!session.offer(piece(b"de")));
         assert!(!session.is_active());
+        assert!(!session.offer(piece("1-1", vec![1])) && !session.offer(Action::Record(record)));
+        let directory = root.join(&session.id);
+        assert_eq!(std::fs::read(directory.join("1-0.response")).unwrap(), b"HTTP");
+        assert_eq!(contents(&directory), (vec!["1-0".into()], vec!["1-0.response".into()]));
+        let summary: Value = serde_json::from_slice(&std::fs::read(directory.join(SUMMARY_FILE)).unwrap()).unwrap();
+        assert_eq!(summary["endReason"], "stopped");
+        assert!(summary["endedAt"].is_string());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn records_older_than_the_window_go_with_their_messages() {
+        let root = scratch_root("records_older_than_the_window_go_with_their_messages");
+        let mut w = writer(&root, 600, Retention::default());
+        assert_eq!(w.time_to_next_deletion(seconds(0)), None);
+        append(&mut w, "9-0", 5, seconds(0));
+        exchange(&mut w, "1-0", 10, seconds(0));
+        exchange(&mut w, "1-1", 10, seconds(30));
+        exchange(&mut w, "2-0", 10, seconds(61));
+        assert_eq!(w.segments.len(), 2, "a segment takes records for a minute");
+        assert_eq!(w.time_to_next_deletion(seconds(61)), Some(Duration::from_secs(569)));
+        w.delete_old(seconds(629));
+        assert_eq!(contents(&w.directory).0, ["1-0", "1-1", "2-0"]);
+        w.delete_old(seconds(630));
+        // The exchange still open keeps what it has.
+        assert_eq!(contents(&w.directory), (vec!["2-0".into()], vec!["2-0.response".into(), "9-0.response".into()]));
+        let line = json!({ "id": "2-0" }).to_string().len() as u64 + 1;
+        assert_eq!(locked(&w.state).bytes, 10 + line + 5);
+        w.delete_old(seconds(700));
+        assert_eq!(contents(&w.directory), (vec![], vec!["9-0.response".into()]));
+        assert_eq!(w.time_to_next_deletion(seconds(700)), None);
+        // Its record starts a new segment, and counts from when it ended.
+        w.write(Item::Record(json!({ "id": "9-0" })), seconds(701)).unwrap();
+        w.delete_old(seconds(1300));
+        assert_eq!(contents(&w.directory).0, ["9-0"]);
+        w.delete_old(seconds(1301));
+        assert_eq!(contents(&w.directory), (vec![], vec![]));
+        assert_eq!(locked(&w.state).bytes, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shorter_window_applies_to_what_is_there_and_an_ended_session_stays() {
+        let root = scratch_root("a_shorter_window_applies_to_what_is_there_and_an_ended_session_stays");
+        let mut w = writer(&root, 3600, Retention::default());
+        for (i, s) in [0, 100, 200].into_iter().enumerate() {
+            exchange(&mut w, &format!("{i}-0"), 1, seconds(s));
+        }
+        w.write(Item::Window(Duration::from_secs(150)), seconds(250)).unwrap();
+        w.delete_old(seconds(250));
+        assert_eq!(contents(&w.directory).0, ["2-0"], "100 s is the window's 150 s ago");
+        w.write(Item::End(EndReason::Stopped), seconds(300)).unwrap();
+        w.delete_old(seconds(100_000));
+        assert_eq!(contents(&w.directory).0, ["2-0"]);
+        assert_eq!(w.time_to_next_deletion(seconds(300)), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ending_deletes_what_the_window_has_passed() {
+        let root = scratch_root("ending_deletes_what_the_window_has_passed");
+        let mut w = writer(&root, 600, Retention::default());
+        exchange(&mut w, "1-0", 1, seconds(0));
+        exchange(&mut w, "2-0", 1, seconds(500));
+        // The process was suspended meanwhile, so nothing was deleted on time.
+        w.write(Item::End(EndReason::Stopped), seconds(900)).unwrap();
+        assert_eq!(contents(&w.directory).0, ["2-0"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn past_the_retention_ended_sessions_go_first_then_the_oldest_records() {
+        let root = scratch_root("past_the_retention_ended_sessions_go_first_then_the_oldest_records");
+        add_session(&root, "2025-01-01T000000Z-1", true, 3000);
+        add_session(&root, "2025-01-02T000000Z-1", true, 3000);
+        let mut w = writer(&root, 600, Retention { bytes: 10_000, sessions: 100 });
+        w.prune_others();
+        assert_eq!(sessions_in(&root).len(), 3);
+        // A segment ends at a twentieth of the retention, so each of these has its own.
+        for i in 0..3 {
+            exchange(&mut w, &format!("{i}-0"), 2000, seconds(i));
+        }
+        assert_eq!(sessions_in(&root), ["2025-01-02T000000Z-1".to_string(), w.summary.id.clone()]);
+        assert_eq!(contents(&w.directory).0, ["0-0", "1-0", "2-0"]);
+        for i in 3..6 {
+            exchange(&mut w, &format!("{i}-0"), 2000, seconds(i));
+        }
+        assert_eq!(sessions_in(&root), [w.summary.id.clone()]);
+        assert_eq!(contents(&w.directory).0, ["2-0", "3-0", "4-0", "5-0"]);
+        assert!(locked(&w.state).bytes <= 10_000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_piece_past_the_disk_limit_is_refused() {
+        let root = scratch_root("a_piece_past_the_disk_limit_is_refused");
+        let retention = Retention { bytes: 4, sessions: 100 };
+        let session = CaptureSession::start(&root, DEFAULT_WINDOW, retention, None, quiet()).unwrap();
+        assert!(session.offer(piece("1-0", vec![0; QUEUE_LIMIT])));
+        while locked(&session.state).queued > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(session.offer(piece("1-0", vec![0; 4])));
+        assert!(!session.offer(piece("1-0", vec![0; 1])), "the open exchange leaves nothing to delete");
+        assert!(session.is_active());
         session.stop(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn connection_records_do_not_count_toward_the_request_limit() {
-        let root = scratch_root("connection_records_do_not_count_toward_the_request_limit");
-        let limits = Limits { seconds: 60, requests: 1, bytes: 1 << 20 };
-        let log: Logger = Arc::new(|_, _| {});
-        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
-        let a = Assembler::new(1, "s.test".into());
-        let record = a.connection_record(Flag::TooManyConnections, at(0), at(1));
-        assert!(record.is_connection_record());
+    fn a_body_is_recorded_up_to_its_limit() {
+        let mut a = Assembler::new(1, "s.test".into());
+        a.consume(event(EventKind::RequestHead, 0, 0, b"GET / HTTP/1.1\r\n\r\n"), at(0));
+        a.consume(event(EventKind::ResponseHead, 0, 200, b"HTTP/1.1 200 OK\r\n\r\n"), at(0));
+        let mebibyte = vec![0; 1 << 20];
+        for _ in 0..BODY_LIMIT >> 20 {
+            assert_eq!(a.consume(event(EventKind::ResponseBody, 0, 0, &mebibyte), at(1)).len(), 1);
+        }
+        assert!(a.consume(event(EventKind::ResponseBody, 0, 0, b"x"), at(1)).is_empty());
+        let actions = a.consume(event(EventKind::ResponseEnd, 0, 0, b""), at(2));
+        let [Action::Record(record)] = actions.as_slice() else { panic!("{actions:?}") };
+        assert_eq!(record.flags, vec![Flag::Truncated]);
+        assert_eq!(record.response_body_bytes, BODY_LIMIT + 1);
+    }
+
+    #[test]
+    fn a_connection_is_noted_again_once_its_record_is_gone() {
+        let root = scratch_root("a_connection_is_noted_again_once_its_record_is_gone");
+        let window = Duration::from_secs(1);
+        let session = CaptureSession::start(&root, window, Retention::default(), None, quiet()).unwrap();
+        let record = Assembler::new(1, "s.test".into()).connection_record(Flag::TooManyConnections, at(0), at(1));
+        assert!(session.note_once("pinned s.test"));
         assert!(session.offer(Action::Record(Box::new(record))));
-        assert!(session.is_active(), "a connection record is not a request");
-        assert!(session.note_once("pinned s.test") && !session.note_once("pinned s.test"));
-        session.stop(Duration::from_secs(2));
-        assert!(!session.is_renewable(), "a stopped session stays stopped");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_session_that_reached_a_limit_can_be_renewed() {
-        let root = scratch_root("a_session_that_reached_a_limit_can_be_renewed");
-        let limits = Limits { seconds: 60, requests: 10, bytes: 2 };
-        let log: Logger = Arc::new(|_, _| {});
-        let session = CaptureSession::start(&root, limits, Retention::default(), None, log).unwrap();
-        assert!(!session.is_renewable());
-        assert!(!session.offer(Action::Append { record_id: "1-0".into(), file: "1-0.response".into(), data: vec![0; 3] }));
-        assert!(session.is_renewable());
+        assert!(!session.note_once("pinned s.test"));
+        // Nothing else arrives: the writer wakes up by itself.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.note_once("pinned s.test") {
+            assert!(Instant::now() < deadline, "the record was not deleted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(contents(&root.join(&session.id)), (vec![], vec![]));
         session.stop(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1092,27 +1337,30 @@ mod tests {
     #[test]
     fn a_new_session_deletes_the_oldest_ended_ones_beyond_the_retention() {
         let root = scratch_root("a_new_session_deletes_the_oldest_ended_ones_beyond_the_retention");
-        let old = |name: &str, ended: bool, size: usize| {
-            let directory = root.join(name);
-            std::fs::create_dir_all(&directory).unwrap();
-            let summary = if ended { json!({"id": name, "endedAt": "x"}) } else { json!({"id": name}) };
-            std::fs::write(directory.join(SUMMARY_FILE), summary.to_string()).unwrap();
-            std::fs::write(directory.join("1-0.response"), vec![0u8; size]).unwrap();
-        };
-        old("2026-01-01T000000Z-1", true, 3000);
-        old("2026-01-02T000000Z-1", false, 3000);
-        old("2026-01-03T000000Z-1", true, 3000);
-        old("2026-01-04T000000Z-1", true, 3000);
-        let log: Logger = Arc::new(|_, _| {});
+        add_session(&root, "2026-01-01T000000Z-1", true, 3000);
+        add_session(&root, "2026-01-02T000000Z-1", false, 3000);
+        add_session(&root, "2026-01-03T000000Z-1", true, 3000);
+        add_session(&root, "2026-01-04T000000Z-1", true, 3000);
         let retention = Retention { bytes: 7000, sessions: 100 };
-        let session = CaptureSession::start(&root, Limits::default(), retention, None, log).unwrap();
+        let session = CaptureSession::start(&root, DEFAULT_WINDOW, retention, None, quiet()).unwrap();
         session.stop(Duration::from_secs(2));
-        let mut left: Vec<String> =
-            std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
         // The oldest ended one and the next ended one go; the one still being written
         // (no end, just modified) and the newest stay.
+        let left = sessions_in(&root);
         assert_eq!(left, vec!["2026-01-02T000000Z-1".to_string(), "2026-01-04T000000Z-1".into(), session.id.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn more_sessions_than_the_retention_allows_lose_the_oldest() {
+        let root = scratch_root("more_sessions_than_the_retention_allows_lose_the_oldest");
+        for day in 1..=3 {
+            add_session(&root, &format!("2026-01-0{day}T000000Z-1"), true, 1);
+        }
+        let retention = Retention { bytes: 1 << 20, sessions: 2 };
+        let session = CaptureSession::start(&root, DEFAULT_WINDOW, retention, None, quiet()).unwrap();
+        session.stop(Duration::from_secs(2));
+        assert_eq!(sessions_in(&root), ["2026-01-03T000000Z-1".to_string(), session.id.clone()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

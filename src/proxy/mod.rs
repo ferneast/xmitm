@@ -581,8 +581,6 @@ pub(crate) struct Ctx {
     bypass: Mutex<BypassTable>,
     pub slots: Slots,
     pub udp_idle: Duration,
-    /// Held while a capture session that reached a limit is replaced.
-    renewing: Mutex<()>,
     authority: Option<Authority>,
     verifier: Option<Arc<dyn ServerCertVerifier>>,
     available: Available,
@@ -592,12 +590,17 @@ pub(crate) struct Ctx {
 struct RuleState {
     excluded: HostList,
     forward_only: bool,
+    capture_window: Option<Duration>,
 }
 
 impl RuleState {
     fn read(directory: &std::path::Path) -> RuleState {
         let rules = std::fs::read(directory.join(RULES_FILE)).map(|b| Rules::parse(&b)).unwrap_or_default();
-        RuleState { excluded: HostList::new(&rules.bypass_hosts), forward_only: rules.forward_only }
+        RuleState {
+            excluded: HostList::new(&rules.bypass_hosts),
+            forward_only: rules.forward_only,
+            capture_window: rules.capture_window,
+        }
     }
 }
 
@@ -616,7 +619,6 @@ impl Ctx {
             bypass: Mutex::new(bypass),
             slots,
             udp_idle: parts.options.udp_idle,
-            renewing: Mutex::new(()),
             authority: parts.authority,
             verifier: parts.options.verifier,
             available: parts.options.available,
@@ -702,7 +704,7 @@ impl Ctx {
         let root = self.data_directory.join("Capture");
         let session = CaptureSession::start(
             &root,
-            self.settings.capture_limits,
+            self.capture_window(),
             self.settings.capture_retention,
             self.settings.capture_notification.clone(),
             log,
@@ -713,20 +715,13 @@ impl Ctx {
         session
     }
 
-    /// True while a capture session is active, starting a new one when the last reached
-    /// a limit.
+    fn capture_window(&self) -> Duration {
+        locked(&self.rules).capture_window.unwrap_or(self.settings.capture_window)
+    }
+
+    /// False once writing the capture session failed; true without one.
     fn capture_continues(&self) -> bool {
-        let _renewing = locked(&self.renewing);
-        let Some(current) = self.shared.capture() else { return true };
-        if current.is_active() {
-            return true;
-        }
-        if !current.is_renewable() {
-            return false;
-        }
-        let Some(next) = self.start_capture() else { return false };
-        *locked(&self.shared.capture) = Some(next);
-        true
+        self.shared.capture().is_none_or(|c| c.is_active())
     }
 
     /// Reads the rules file and the bypass table again: the app writes the one and deletes
@@ -735,6 +730,9 @@ impl Ctx {
         let rules = RuleState::read(&self.data_directory);
         let (excluded, forward_only) = (rules.excluded.len(), rules.forward_only);
         *locked(&self.rules) = rules;
+        if let Some(capture) = self.shared.capture() {
+            capture.set_window(self.capture_window());
+        }
         let bypassed = {
             let mut table = locked(&self.bypass);
             table.reload();
@@ -765,7 +763,6 @@ impl Ctx {
         if let Some(reason) = locked(&self.bypass).reason(name) {
             return Decision::Bypassed(reason);
         }
-        // Last, so that only a connection that would be decrypted starts a new session.
         if !self.capture_continues() {
             return Decision::SessionOver;
         }
@@ -811,12 +808,9 @@ impl Ctx {
         }
     }
 
-    /// The capture session a record goes to, starting a new one when the last reached a
-    /// limit; None when capture is off or the session was stopped.
+    /// The capture session a record goes to; None when capture is off or the session is
+    /// over.
     pub fn capture_for_record(&self) -> Option<Arc<CaptureSession>> {
-        if !self.capture_continues() {
-            return None;
-        }
         self.shared.capture().filter(|c| c.is_active())
     }
 

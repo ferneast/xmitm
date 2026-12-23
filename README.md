@@ -80,11 +80,16 @@ datagrams, each with its far end. Everything else happens in the library:
   to a session directory: an index of JSON lines plus each message's head and body.
   Each exchange records when the request was read in full and when the response head
   arrived from the server, which splits its duration into sending, waiting and
-  receiving. A slow disk truncates a body instead of holding a connection back. A host
-  that was not decrypted gets a record of its own saying why, once per reason in a
-  session. Records carry the client's signing identifier. A session
-  that reaches a limit is followed by a new one at the next decrypted connection, and
-  the oldest ended sessions are deleted to keep the directory within its retention.
+  receiving. A slow disk truncates a body instead of holding a connection back, and no
+  more than 100 MiB of a body is recorded. A host that was not decrypted gets a record of
+  its own saying why, once per reason while that record is kept. Records carry the
+  client's signing identifier.
+- **One session per run, holding its last while.** A proxy writes one session from start
+  to stop. Records older than `captureSeconds` are deleted with their messages while it
+  runs, within about a minute; a stopped session stays as it is. The index is a series
+  of files, `index/000001.jsonl` and on, each deleted whole. The oldest ended sessions,
+  then the running session's oldest records, are deleted to keep the directory within
+  its retention.
 
 ## TLS
 
@@ -136,7 +141,7 @@ keys and values of the wrong type are ignored.
 | `decryptHosts` | Host names whose TLS connections are decrypted; `*.example.com` matches subdomains, and an empty list turns decryption off. | `["*"]`: every host |
 | `http2` | Relay HTTP/2 when the server chooses it. | `true` |
 | `capture` | `none`, `heads` or `bodies`. | `bodies` |
-| `captureSeconds`, `captureRequests`, `captureMiB` | When a capture session ends. | 1800, 5000, 200 |
+| `captureSeconds` | How long the running session keeps a record. `rules.json` can set it too. | 1800 |
 | `captureRetainMiB`, `captureRetainSessions` | What the capture directory keeps, oldest ended sessions deleted first. | 500, 100 |
 | `captureNotification` | A Darwin notification posted when a session's index grows. | none |
 | `dnsServers` | Resolver addresses whose queries the proxy answers through the system resolver. | none: port 53 is forwarded like any other |
@@ -150,7 +155,9 @@ keys and values of the wrong type are ignored.
 
 `rules.json` in the data directory is read at start and on every reload:
 `{"bypassHosts": ["*.example.com"]}` passes those hosts through, and
-`{"decrypt": false}` forwards every connection. A `decryptHosts` key there is ignored.
+`{"decrypt": false}` forwards every connection. `{"captureSeconds": 600}` takes the place
+of the configuration's; a shorter one deletes what it leaves out at once. A `decryptHosts`
+key there is ignored.
 
 ## Building
 

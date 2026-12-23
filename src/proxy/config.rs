@@ -4,11 +4,12 @@
 //! and what the rules file the app writes can change while the proxy runs.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::http1::Capture;
-use crate::proxy::capture::{Limits, Retention};
+use crate::proxy::capture::{Retention, DEFAULT_WINDOW};
 use crate::proxy::memory::{Overrides, MEBIBYTE};
 use crate::proxy::upstream::DEFAULT_SEND_BUFFER;
 
@@ -47,10 +48,10 @@ pub struct Settings {
     pub http2: bool,
     /// `capture`: `none`, `heads` or `bodies` (the default).
     pub capture: Capture,
-    /// `captureSeconds`, `captureRequests`, `captureMiB`.
-    pub capture_limits: Limits,
-    /// What the capture directory keeps of ended sessions (`captureRetainMiB`,
-    /// `captureRetainSessions`).
+    /// How long the capture session keeps a record (`captureSeconds`), unless the rules
+    /// file says otherwise.
+    pub capture_window: Duration,
+    /// What the capture directory keeps (`captureRetainMiB`, `captureRetainSessions`).
     pub capture_retention: Retention,
     /// The Darwin notification posted when a capture session's index grows
     /// (`captureNotification`, set by the host).
@@ -73,7 +74,7 @@ impl Default for Settings {
             decrypt_hosts: vec!["*".to_string()],
             http2: true,
             capture: Capture::HeadsAndBodies,
-            capture_limits: Limits::default(),
+            capture_window: DEFAULT_WINDOW,
             capture_retention: Retention::default(),
             capture_notification: None,
             dns_servers: Vec::new(),
@@ -114,14 +115,8 @@ impl Settings {
             Some("heads") => Capture::Heads,
             _ => Capture::HeadsAndBodies,
         };
-        if let Some(seconds) = positive("captureSeconds") {
-            settings.capture_limits.seconds = seconds;
-        }
-        if let Some(requests) = positive("captureRequests") {
-            settings.capture_limits.requests = requests;
-        }
-        if let Some(mib) = positive("captureMiB") {
-            settings.capture_limits.bytes = mib << 20;
+        if let Some(window) = capture_window(&map) {
+            settings.capture_window = window;
         }
         if let Some(mib) = positive("captureRetainMiB") {
             settings.capture_retention.bytes = mib << 20;
@@ -149,6 +144,8 @@ pub struct Rules {
     pub forward_only: bool,
     /// `bypassHosts`: hosts never decrypted, in the decrypt list's pattern syntax.
     pub bypass_hosts: Vec<String>,
+    /// `captureSeconds`, in place of the configuration's.
+    pub capture_window: Option<Duration>,
 }
 
 impl Rules {
@@ -157,8 +154,15 @@ impl Rules {
         Rules {
             forward_only: map.get("decrypt").and_then(Value::as_bool) == Some(false),
             bypass_hosts: strings(map.get("bypassHosts")),
+            capture_window: capture_window(&map),
         }
     }
+}
+
+/// `captureSeconds`, a year at most.
+fn capture_window(map: &Map<String, Value>) -> Option<Duration> {
+    let seconds = map.get("captureSeconds").and_then(number).filter(|n| *n > 0)?;
+    Some(Duration::from_secs(seconds.min(365 * 86_400)))
 }
 
 /// A property list number arrives as an integer or a float.
@@ -180,7 +184,7 @@ mod tests {
     #[test]
     fn reads_the_vendor_configuration() {
         let json = br#"{"forwardInFlightKiB": 512, "sendBufferKiB": 256.0, "decryptHosts": ["a.test", 3, "*.b.test"],
-            "capture": "heads", "captureSeconds": 30, "captureRequests": 0, "captureMiB": 5,
+            "capture": "heads", "captureSeconds": 30,
             "captureNotification": "x.capture", "workerThreads": 20, "http2": false, "unknown": true,
             "dnsServers": ["198.18.0.53", "2001:2::53", "resolver.test", 5, "::ffff:192.0.2.1"]}"#;
         let s = Settings::parse(json);
@@ -188,7 +192,8 @@ mod tests {
         assert_eq!(s.send_buffer, 256 * 1024);
         assert_eq!(s.decrypt_hosts, vec!["a.test", "*.b.test"]);
         assert_eq!(s.capture, Capture::Heads);
-        assert_eq!(s.capture_limits, Limits { seconds: 30, requests: Limits::default().requests, bytes: 5 << 20 });
+        assert_eq!(s.capture_window, Duration::from_secs(30));
+        assert_eq!(Settings::parse(br#"{"captureSeconds": 0}"#).capture_window, DEFAULT_WINDOW);
         assert_eq!(s.capture_notification.as_deref(), Some("x.capture"));
         assert_eq!(s.worker_threads, 8);
         assert!(!s.http2);
@@ -214,8 +219,15 @@ mod tests {
 
     #[test]
     fn reads_the_rules_file() {
-        let rules = Rules::parse(br#"{"bypassHosts": ["bank.test", 1, "*.pay.test"], "decrypt": true}"#);
-        assert_eq!(rules, Rules { forward_only: false, bypass_hosts: vec!["bank.test".into(), "*.pay.test".into()] });
+        let rules = Rules::parse(br#"{"bypassHosts": ["bank.test", 1, "*.pay.test"], "decrypt": true, "captureSeconds": 600}"#);
+        assert_eq!(
+            rules,
+            Rules {
+                forward_only: false,
+                bypass_hosts: vec!["bank.test".into(), "*.pay.test".into()],
+                capture_window: Some(Duration::from_secs(600)),
+            }
+        );
         assert!(Rules::parse(br#"{"decrypt": false}"#).forward_only);
         // An earlier version's file: its decrypt list no longer limits anything.
         assert_eq!(Rules::parse(br#"{"decryptHosts": ["a.test"]}"#), Rules::default());
