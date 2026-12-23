@@ -22,10 +22,13 @@ datagrams, each with its far end. Everything else happens in the library:
   are passed through.
 - **A bypass table that outlives the process.** A host is added to `bypassed.json` in
   the data directory, and its later connections are passed through, when decrypting it
-  fails in a way a retry would not fix: the client rejects the proxy's certificate (an
-  alert, or a close during the handshake), the server's certificate fails verification,
-  or the server requires a client certificate. The host removes entries by rewriting the
-  file and reloading.
+  fails in a way a retry would not fix: the client rejects the proxy's certificate, the
+  server's certificate fails verification, or the server requires a client certificate.
+  An alert rejects the certificate. A handshake closed without one may have been cancelled
+  instead, or its client suspended meanwhile, so that takes two: each closed within three
+  seconds of the certificate, the second on a connection opened after the first closed,
+  and no handshake of that client with that host finished in between. The host removes
+  entries by rewriting the file and reloading.
 - **UDP forwarded, QUIC closed.** Each UDP flow, one socket of the client, gets one
   unconnected socket of the proxy's: datagrams go to whatever far end each names, names
   resolved once per flow, and what comes back is handed to the client as sent by the far

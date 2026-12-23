@@ -3,7 +3,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -18,10 +18,10 @@ use crate::proxy::capture::{key_exchange_name, Action, Assembler, CaptureSession
 use crate::proxy::h2;
 use crate::proxy::flow::{Chunk, Flow, InFlightRead, Kind};
 use crate::proxy::host::{Close, Level};
-use crate::proxy::policy::{shows_pinning, BypassReason, Decision};
+use crate::proxy::policy::{BypassReason, Decision};
 use crate::proxy::slots::{self, Acquired, Evictable, Permit};
 use crate::proxy::upstream::{self, read_chunk};
-use crate::proxy::{Ctx, Destination};
+use crate::proxy::{locked, Ctx, Destination};
 
 /// How long writers may go on delivering queued output after a failure.
 const DRAIN_AFTER_FAILURE: Duration = Duration::from_secs(2);
@@ -650,9 +650,10 @@ impl Drop for DecryptSlot<'_> {
     }
 }
 
-/// Why decrypting the host failed in a way a retry would not fix, if it did.
-fn bypass_reason(outcome: &Outcome) -> Option<BypassReason> {
-    if shows_pinning(outcome.pinning) {
+/// Why decrypting the host failed in a way a retry would not fix, if it did. `refused`: the
+/// app has shown that it refuses the proxy's certificate.
+fn bypass_reason(outcome: &Outcome, refused: bool) -> Option<BypassReason> {
+    if refused {
         return Some(BypassReason::Pinned);
     }
     if outcome.error == ErrorKind::UpstreamCertificate {
@@ -692,9 +693,18 @@ async fn decrypt(
     let capture = ctx.shared.capture();
     let mut assembler = capture.as_ref().map(|_| assembler_for(target, &server_name, "https"));
     let (reader, mut writer) = stream.into_split();
-    let outcome = if !handshake(ctx, flow, &mut conn, &reader, &mut writer).await {
+    let mut refused = false;
+    let outcome = if let Err(closed_after) = handshake(ctx, flow, &mut conn, &reader, &mut writer).await {
+        refused = match conn.pinning {
+            Pinning::Alert => true,
+            Pinning::ClosedInHandshake => closed_after.is_some_and(|after| {
+                locked(&ctx.refusals).closed(&server_name, &target.app, target.started_at, SystemTime::now(), after)
+            }),
+            Pinning::ClosedWithoutData | Pinning::None => false,
+        };
         Outcome::of(&conn, false)
     } else {
+        locked(&ctx.refusals).accepted(&server_name, &target.app);
         note_established(ctx, id, &conn, assembler.as_mut());
         let registration = ctx.slots.register(id);
         let evictable = Some(registration.evictable.clone());
@@ -705,7 +715,7 @@ async fn decrypt(
         }
     };
 
-    let reason = bypass_reason(&outcome);
+    let reason = bypass_reason(&outcome, refused);
     let added = reason.is_some_and(|reason| ctx.record_bypass(&server_name, reason, &target.app));
     let flag = reason.map(bypass_flag);
     let failed =
@@ -757,23 +767,26 @@ async fn decrypt(
 
 /// Both handshakes, in turn: until the connection is established one side waits for
 /// the other, so one loop writes what the engine produced and reads the side it waits
-/// for. False when the connection failed; what the engine had for either side, an alert
-/// above all, is written by then.
+/// for. An error when the connection failed: how long after the last bytes for it the app
+/// closed, if it did. What the engine had for either side, an alert above all, is written
+/// by then.
 async fn handshake(
     ctx: &Ctx,
     flow: &Flow,
     conn: &mut Conn,
     reader: &OwnedReadHalf,
     writer: &mut OwnedWriteHalf,
-) -> bool {
+) -> Result<(), Option<Duration>> {
     let id = flow.id;
     let mut pacer = ReadPacer::first_request();
+    let mut answered: Option<Instant> = None;
+    let mut closed_after = None;
     loop {
         let upstream_bound = take_all(conn, Side::Upstream);
         if !upstream_bound.is_empty() {
             if let Err(e) = writer.write_all(&upstream_bound).await {
                 ctx.log(Level::Debug, &format!("decrypt #{id} upstream write failed in the handshake: {e}"));
-                return false;
+                return Err(closed_after);
             }
         }
         let app_bound = take_all(conn, Side::App);
@@ -781,13 +794,16 @@ async fn handshake(
             let held = ctx.shared.budget.charge(app_bound.capacity());
             if let Err(e) = flow.write(app_bound, held).await {
                 ctx.log(Level::Debug, &format!("decrypt #{id} app write failed in the handshake: {e}"));
-                return false;
+                return Err(closed_after);
             }
+            answered = Some(Instant::now());
         }
         if conn.state() == State::Failed {
-            return false;
+            return Err(closed_after);
         }
-        let Some(side) = conn.awaiting() else { return conn.state() == State::Established };
+        let Some(side) = conn.awaiting() else {
+            return if conn.state() == State::Established { Ok(()) } else { Err(closed_after) };
+        };
         ctx.wait_for_headroom().await;
         let read = match side {
             Side::App => flow.read(&pacer).await.map(|read| {
@@ -810,19 +826,18 @@ async fn handshake(
                 let _ = conn.feed(side, &data);
                 drop((data, held));
             }
-            Ok(None) => {
+            ended => {
+                if let Err(e) = ended {
+                    ctx.log(Level::Debug, &format!("decrypt #{id} {side:?} read ended in the handshake: {e}"));
+                }
+                if side == Side::App {
+                    closed_after = answered.map(|at| at.elapsed());
+                }
                 conn.eof(side);
                 // The engine fails on an end mid-handshake; this only stops the loop from
                 // reading an ended side again should it not.
                 if conn.state() != State::Failed {
-                    return false;
-                }
-            }
-            Err(e) => {
-                ctx.log(Level::Debug, &format!("decrypt #{id} {side:?} read ended in the handshake: {e}"));
-                conn.eof(side);
-                if conn.state() != State::Failed {
-                    return false;
+                    return Err(closed_after);
                 }
             }
         }

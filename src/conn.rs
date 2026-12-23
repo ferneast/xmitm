@@ -92,7 +92,8 @@ pub enum Pinning {
     None = 0,
     /// It answered the certificate with bad_certificate, unknown_ca or certificate_unknown.
     Alert = 1,
-    /// It closed after receiving the certificate, before finishing its handshake.
+    /// It closed after receiving the certificate, before finishing its handshake. An app
+    /// that cancels a request, or is suspended meanwhile, does so too: once is not evidence.
     ClosedInHandshake = 2,
     /// It finished the handshake, then closed without sending a byte. A connection
     /// opened ahead of need and dropped unused ends the same way, so this alone is not

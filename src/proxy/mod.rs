@@ -44,7 +44,7 @@ use config::{Rules, Settings};
 use flow::{Kind, ReadResult, Slot};
 use host::{Close, Datagram, Host, Level, WriteBuffer};
 use memory::{Available, Sample, Thresholds};
-use policy::{BypassReason, BypassTable, Decision, HostList};
+use policy::{BypassReason, BypassTable, Decision, HostList, Refusals};
 use slots::{Acquired, Slots};
 
 /// How long a connection waits for a decrypt slot before it is passed through. A
@@ -59,6 +59,9 @@ const MIN_IDLE: Duration = Duration::from_secs(5);
 /// A UDP flow that carried no datagram either way for this long is closed: the app's
 /// socket may stay open for as long as the app likes.
 const UDP_IDLE: Duration = Duration::from_secs(120);
+/// An app that closes later than this after the certificate has not refused it. A refusal
+/// takes URLSession about 10 ms, but an app may look at the certificate on a busy thread.
+const PROMPT_REFUSAL: Duration = Duration::from_secs(3);
 /// How long `stop` waits for the runtime, and for the capture writer.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RULES_FILE: &str = "rules.json";
@@ -216,6 +219,7 @@ pub struct Options {
     pub slot_wait: Duration,
     pub min_idle: Duration,
     pub udp_idle: Duration,
+    pub prompt_refusal: Duration,
 }
 
 impl Default for Options {
@@ -226,6 +230,7 @@ impl Default for Options {
             slot_wait: SLOT_WAIT,
             min_idle: MIN_IDLE,
             udp_idle: UDP_IDLE,
+            prompt_refusal: PROMPT_REFUSAL,
         }
     }
 }
@@ -580,6 +585,7 @@ pub(crate) struct Ctx {
     /// The configuration's `decrypt`, then the host's `set_decrypt`.
     decrypt: AtomicBool,
     bypass: Mutex<BypassTable>,
+    pub refusals: Mutex<Refusals>,
     pub slots: Slots,
     pub udp_idle: Duration,
     authority: Option<Authority>,
@@ -618,6 +624,7 @@ impl Ctx {
             rules: Mutex::new(RuleState::read(&parts.data_directory)),
             decrypt: AtomicBool::new(decrypt),
             bypass: Mutex::new(bypass),
+            refusals: Mutex::new(Refusals::new(parts.options.prompt_refusal)),
             slots,
             udp_idle: parts.options.udp_idle,
             authority: parts.authority,

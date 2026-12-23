@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -113,12 +113,55 @@ impl BypassReason {
     }
 }
 
-/// How one intercepted connection's handshake shows the app refused the proxy's
-/// certificate. Only an alert or a close during the handshake counts: a connection that
-/// finished its handshake and closed unused is how a client warms up a connection too,
-/// and counting it pinned a host that a client had only warmed up.
-pub fn shows_pinning(pinning: crate::Pinning) -> bool {
-    matches!(pinning, crate::Pinning::Alert | crate::Pinning::ClosedInHandshake)
+/// The handshakes an app closed without an alert, by host and app, and when the first of
+/// them did.
+///
+/// URLSession refuses a certificate this way, about 10 ms after it got it, but an app that
+/// cancels a request ends the handshake just the same, and one suspended in the background
+/// ends it whenever it runs again (iOS 27.3). So a late close says nothing, and a prompt
+/// one counts only when a connection opened since is closed that way too, with no
+/// handshake finished in between: an app that refuses the certificate does so every time.
+/// Connections already open at the first close are not a second try; a page left while it
+/// loads closes several at once.
+pub struct Refusals {
+    /// How soon after the certificate a close is prompt.
+    prompt: Duration,
+    first: HashMap<(String, String), SystemTime>,
+}
+
+impl Refusals {
+    /// Hosts remembered at most; all are forgotten beyond, which costs each one more try.
+    const CAPACITY: usize = 256;
+
+    pub fn new(prompt: Duration) -> Refusals {
+        Refusals { prompt, first: HashMap::new() }
+    }
+
+    /// A connection opened at `opened` was closed by the app `after` it was sent the
+    /// certificate. True when that shows that the app refuses it.
+    pub fn closed(&mut self, host: &str, app: &str, opened: SystemTime, now: SystemTime, after: Duration) -> bool {
+        if after > self.prompt {
+            return false;
+        }
+        let key = (normalized(host), app.to_string());
+        if let Some(first) = self.first.get(&key) {
+            let again = opened > *first;
+            if again {
+                self.first.remove(&key);
+            }
+            return again;
+        }
+        if self.first.len() >= Self::CAPACITY {
+            self.first.clear();
+        }
+        self.first.insert(key, now);
+        false
+    }
+
+    /// The app finished a handshake with the host.
+    pub fn accepted(&mut self, host: &str, app: &str) {
+        self.first.remove(&(normalized(host), app.to_string()));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,7 +290,6 @@ impl Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Pinning;
 
     #[test]
     fn exact_patterns_match_their_host_only() {
@@ -292,11 +334,41 @@ mod tests {
     }
 
     #[test]
-    fn only_alerts_and_handshake_closes_show_pinning() {
-        assert!(shows_pinning(Pinning::Alert));
-        assert!(shows_pinning(Pinning::ClosedInHandshake));
-        assert!(!shows_pinning(Pinning::ClosedWithoutData), "a warmed-up connection closes the same way");
-        assert!(!shows_pinning(Pinning::None));
+    fn a_second_prompt_close_by_a_later_connection_shows_a_refusal() {
+        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let (prompt, late) = (Duration::from_millis(10), Duration::from_secs(13));
+        let mut refusals = Refusals::new(Duration::from_secs(3));
+        assert!(!refusals.closed("a.test", "app", at(0), at(100), prompt), "it may have been cancelled");
+        assert!(!refusals.closed("a.test", "app", at(50), at(110), prompt), "opened before the first was closed");
+        assert!(!refusals.closed("b.test", "app", at(200), at(300), prompt), "another host");
+        assert!(!refusals.closed("a.test", "other", at(200), at(300), prompt), "another app");
+        assert!(!refusals.closed("a.test", "app", at(200), at(13_200), late), "suspended meanwhile");
+        assert!(refusals.closed("A.test.", "app", at(14_000), at(14_100), prompt));
+        assert!(!refusals.closed("a.test", "app", at(15_000), at(15_100), prompt), "counted from the start again");
+    }
+
+    #[test]
+    fn a_late_close_is_not_the_first_of_two() {
+        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let mut refusals = Refusals::new(Duration::from_secs(3));
+        assert!(!refusals.closed("a.test", "app", at(0), at(13_000), Duration::from_secs(13)));
+        assert!(!refusals.closed("a.test", "app", at(14_000), at(14_100), Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn a_finished_handshake_clears_an_earlier_close() {
+        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let prompt = Duration::from_millis(10);
+        let mut refusals = Refusals::new(Duration::from_secs(3));
+        assert!(!refusals.closed("a.test", "app", at(0), at(100), prompt));
+        refusals.accepted("a.test", "app");
+        assert!(!refusals.closed("a.test", "app", at(200), at(300), prompt));
+        refusals.accepted("a.test", "other");
+        assert!(refusals.closed("a.test", "app", at(400), at(500), prompt));
+        for n in 0..=Refusals::CAPACITY {
+            refusals.closed(&format!("{n}.test"), "app", at(600), at(700), prompt);
+        }
+        assert!(refusals.first.len() <= Refusals::CAPACITY);
     }
 
     #[test]

@@ -223,6 +223,8 @@ struct Setup {
     slot_wait: Option<Duration>,
     min_idle: Option<Duration>,
     udp_idle: Option<Duration>,
+    /// How soon after the certificate a close counts as refusing it.
+    prompt_refusal: Option<Duration>,
     /// Bytes of headroom the proxy sees; None for no limit.
     available: Option<Arc<AtomicUsize>>,
 }
@@ -256,6 +258,7 @@ impl Harness {
             slot_wait: setup.slot_wait.unwrap_or(defaults.slot_wait),
             min_idle: setup.min_idle.unwrap_or(defaults.min_idle),
             udp_idle: setup.udp_idle.unwrap_or(defaults.udp_idle),
+            prompt_refusal: setup.prompt_refusal.unwrap_or(defaults.prompt_refusal),
         };
         let proxy = Proxy::start(
             Box::new(host.clone()),
@@ -306,6 +309,11 @@ impl Harness {
 
     fn closes(&self) -> Vec<(u64, Close)> {
         self.host.0.closes.lock().unwrap().clone()
+    }
+
+    /// Flows count from 1.
+    fn wait_for_close_of(&self, flow: u64) {
+        wait_until(|| self.closes().iter().any(|(id, _)| *id == flow));
     }
 
     fn wait_for_closes(&self, count: usize) -> Vec<(u64, Close)> {
@@ -892,6 +900,69 @@ fn a_host_that_pins_is_kept_in_the_bypass_table_until_the_app_deletes_it() {
     assert_eq!(records[0]["method"], "CONNECT");
     assert_eq!(records[0]["flags"], serde_json::json!(["pinned"]));
     assert_eq!(records[0]["app"], "test.app");
+}
+
+/// Starts a handshake and reads as far as the proxy's certificate, without answering.
+fn half_a_handshake(mut app: UnixStream, ca: &Ca) -> UnixStream {
+    let mut hello = Vec::new();
+    app_client(ca, &AppOptions::default()).write_tls(&mut hello).unwrap();
+    app.write_all(&hello).unwrap();
+    assert!(app.read(&mut [0u8; 65536]).unwrap() > 0);
+    app
+}
+
+#[test]
+fn an_app_that_closes_every_handshake_without_an_alert_pins() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "silent-refusal",
+        Setup { authority: Some(authority(&ca)), upstream_ca: Some(upstream), ..Setup::default() },
+    );
+    // Two at once, as when a page is left while it loads.
+    let both = [half_a_handshake(harness.open(None, port), &ca), half_a_handshake(harness.open(None, port), &ca)];
+    drop(both);
+    harness.wait_for_close_of(1);
+    harness.wait_for_close_of(2);
+    assert_eq!(harness.stats().bypassed_hosts, 0);
+    // The app takes the certificate, so those were cancelled.
+    assert!(https_request(harness.open(None, port), &ca, b"taken").is_ok());
+    harness.wait_for_close_of(3);
+    drop(half_a_handshake(harness.open(None, port), &ca));
+    harness.wait_for_close_of(4);
+    assert_eq!(harness.stats().bypassed_hosts, 0);
+    // Closed again by the next connection, with none accepted in between.
+    drop(half_a_handshake(harness.open(None, port), &ca));
+    harness.wait_for_close_of(5);
+    assert_eq!(harness.stats().bypassed_hosts, 1);
+    let table: Value = serde_json::from_slice(&std::fs::read(harness.directory.join("bypassed.json")).unwrap()).unwrap();
+    assert_eq!((&table["hosts"][0]["host"], &table["hosts"][0]["reason"]), (&HOST.into(), &"pinned".into()));
+}
+
+#[test]
+fn an_app_that_closes_its_handshakes_late_does_not_pin() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let port = https_origin(&upstream, ORIGIN_CN);
+    let harness = Harness::start(
+        "late-close",
+        Setup {
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            prompt_refusal: Some(Duration::from_millis(100)),
+            ..Setup::default()
+        },
+    );
+    for flow in 1..=3 {
+        let app = half_a_handshake(harness.open(None, port), &ca);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(app);
+        harness.wait_for_close_of(flow);
+    }
+    assert_eq!(harness.stats().bypassed_hosts, 0);
+    assert!(https_request(harness.open(None, port), &ca, b"still decrypted").is_ok());
+    assert_eq!(harness.stats().passed_through, 0);
 }
 
 #[test]
