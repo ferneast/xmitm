@@ -40,7 +40,8 @@ datagrams, each with its far end. Everything else happens in the library:
   datagram goes to one of them on port 53 is not forwarded, and each query in it is
   answered by asking the system resolver the same question with
   `DNSServiceQueryRecord`, from the proxy's process. The answer carries the records it
-  returned, CNAME chain included, with their remaining TTLs and owner names compressed;
+  returned, CNAME chain included, with their remaining TTLs (30 s at most, so that a
+  client soon asks again after a VPN came or went) and owner names compressed;
   records beyond the query's UDP size are left out rather than truncated, since a
   retry over TCP would reach nothing.
 - **Upstream sockets with a large send buffer.** The proxy resolves names with
@@ -48,6 +49,15 @@ datagrams, each with its far end. Everything else happens in the library:
   a 1 MiB kernel send buffer. Data still waiting in the host's buffers counts against
   the process's memory limit; data in a kernel send buffer does not, so taking a burst
   off the flow quickly keeps the process small.
+- **Follows a device-wide VPN.** The system may confine the proxy's process to a physical
+  interface, as iOS does with an app proxy provider: its own traffic would then go around
+  a VPN that holds the default route, although the client's would have gone through it.
+  Before each upstream connection, and for each far end of a UDP flow, the proxy asks the
+  routing table (`RTM_GET`) which interface leads there, and binds the socket to it when
+  it is a tunnel. Addresses the VPN excludes go direct, as the table says. Lookups go
+  through the tunnel that holds the default route, to its resolver; for a VPN that brings
+  none, one that leaves lookups unanswered for two seconds, they go to the system's, but
+  never again once the VPN's resolver has answered. A connection keeps the way it started.
 - **A byte budget.** The proxy reads a flow only within a process-wide budget of bytes
   in memory, counted where the bytes really are: read and not yet written, or TLS
   output the host has not released yet. Capture copies wait in a queue of their own,

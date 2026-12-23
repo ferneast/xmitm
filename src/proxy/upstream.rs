@@ -23,6 +23,8 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 
+use crate::proxy::route;
+
 pub const DEFAULT_SEND_BUFFER: usize = 1 << 20;
 /// The smallest send buffer tried when the system refuses a larger one.
 const MINIMUM_SEND_BUFFER: usize = 64 * 1024;
@@ -118,6 +120,9 @@ async fn attempt(address: SocketAddr, send_buffer: usize) -> io::Result<TcpStrea
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     set_send_buffer(&socket, send_buffer);
+    if let Some(tunnel) = route::tunnel_to(address.ip()) {
+        route::bind(&socket, address.is_ipv6(), tunnel.index)?;
+    }
     socket.connect(address).await
 }
 
@@ -156,7 +161,22 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = literal.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    Lookup::start(host, port)?.finish().await
+    let addresses = route::lookup(host, |interface| lookup(host.to_string(), port, interface)).await?;
+    if addresses.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no address"));
+    }
+    Ok(addresses)
+}
+
+/// The addresses of `host` as asked on one interface, 0 for the system's choice, and
+/// whether a resolver answered. None is an answer too.
+async fn lookup(host: String, port: u16, interface: u32) -> (io::Result<Vec<SocketAddr>>, bool) {
+    let result = match Lookup::start(&host, port, interface) {
+        Ok(lookup) => lookup.finish().await,
+        Err(e) => Err(e),
+    };
+    let answered = result.is_ok();
+    (result, answered)
 }
 
 pub(super) type DNSServiceRef = *mut c_void;
@@ -241,7 +261,7 @@ struct Lookup {
 unsafe impl Send for Lookup {}
 
 impl Lookup {
-    fn start(host: &str, port: u16) -> io::Result<Lookup> {
+    fn start(host: &str, port: u16, interface: u32) -> io::Result<Lookup> {
         let name = CString::new(host).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host name"))?;
         let mut answers = Box::new(Answers {
             port,
@@ -256,7 +276,7 @@ impl Lookup {
             DNSServiceGetAddrInfo(
                 &mut service,
                 FLAGS_TIMEOUT,
-                0,
+                interface,
                 PROTOCOL_IPV4 | PROTOCOL_IPV6,
                 name.as_ptr(),
                 received,
@@ -300,27 +320,18 @@ impl Lookup {
                 _ = grace.as_mut(), if grace_started => true,
             };
             if grace_over {
-                return self.answer();
+                return Ok(std::mem::take(&mut self.answers.addresses));
             }
             if let Some(error) = self.answers.error {
                 return Err(resolution_error(error));
             }
             if self.answers.answered.contains(&AF_INET) && self.answers.answered.contains(&AF_INET6) {
-                return self.answer();
+                return Ok(std::mem::take(&mut self.answers.addresses));
             }
             if !self.answers.answered.is_empty() && !grace_started {
                 grace_started = true;
                 grace.as_mut().reset(Instant::now() + FAMILY_GRACE);
             }
-        }
-    }
-
-    fn answer(&mut self) -> io::Result<Vec<SocketAddr>> {
-        let addresses = std::mem::take(&mut self.answers.addresses);
-        if addresses.is_empty() {
-            Err(io::Error::new(io::ErrorKind::NotFound, "no address"))
-        } else {
-            Ok(addresses)
         }
     }
 }

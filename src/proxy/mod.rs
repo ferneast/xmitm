@@ -16,6 +16,7 @@ pub mod host;
 pub mod memory;
 pub mod policy;
 mod relay;
+mod route;
 mod slots;
 mod tls;
 mod udp;

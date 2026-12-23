@@ -2,7 +2,7 @@
 //! apps DNS servers that exist nowhere, so that the system sends their lookups through the
 //! proxy, where each is answered by asking the system resolver the same question from this
 //! process, which those servers do not apply to. The answer carries the records the
-//! resolver returned, CNAME chain included, with their remaining TTLs.
+//! resolver returned, CNAME chain included, with their remaining TTLs, 30 s at most.
 //!
 //! Answers that do not fit the query's UDP size lose their last records rather than set
 //! TC: the client would retry over TCP to the same address, which nothing answers, and
@@ -18,10 +18,12 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
 use tokio::sync::{mpsc, Semaphore};
+use tokio::time::Instant;
 
 use crate::proxy::budget::Held;
 use crate::proxy::flow;
 use crate::proxy::host::{Close, Datagram, Level};
+use crate::proxy::route;
 use crate::proxy::udp;
 use crate::proxy::upstream::{self, DNSServiceProcessResult, DNSServiceRef, DNSServiceRefDeallocate, DNSServiceRefSockFD, ServiceFd};
 use crate::proxy::{Ctx, UdpDestination};
@@ -33,6 +35,10 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT: usize = 16;
 /// Records one answer keeps.
 const MAX_RECORDS: usize = 64;
+/// The longest a client may keep an answer, in seconds. The system drops what a client has
+/// cached when a VPN comes or goes, but not what came from the host's made-up servers,
+/// which stay the same: those answers have to run out by themselves.
+const MAX_TTL: u32 = 30;
 /// The UDP payload this side accepts, sent back to a client that offers EDNS.
 const EDNS_PAYLOAD: u16 = 4096;
 const CLASSIC_PAYLOAD: usize = 512;
@@ -534,10 +540,19 @@ const NO_SUCH_RECORD: i32 = -65554;
 
 /// Asks the system resolver for one record set, giving up after `timeout`.
 pub(crate) async fn lookup(name: &str, qtype: u16, qclass: u16, timeout: Duration) -> Answer {
-    match RecordLookup::start(name, qtype, qclass) {
-        Some(lookup) => lookup.finish(timeout).await,
+    let deadline = Instant::now() + timeout;
+    route::lookup(name, |interface| ask_resolver(name.to_string(), qtype, qclass, interface, deadline)).await
+}
+
+/// The record set as asked on one interface, 0 for the system's choice, and whether a
+/// resolver answered.
+async fn ask_resolver(name: String, qtype: u16, qclass: u16, interface: u32, deadline: Instant) -> (Answer, bool) {
+    let answer = match RecordLookup::start(&name, qtype, qclass, interface) {
+        Some(lookup) => lookup.finish(deadline).await,
         None => Answer::failure(),
-    }
+    };
+    let answered = answer.rcode != Rcode::ServFail;
+    (answer, answered)
 }
 
 /// One `DNSServiceQueryRecord` call. Like the upstream lookups, its socket is watched by
@@ -554,7 +569,7 @@ struct RecordLookup {
 unsafe impl Send for RecordLookup {}
 
 impl RecordLookup {
-    fn start(name: &str, qtype: u16, qclass: u16) -> Option<RecordLookup> {
+    fn start(name: &str, qtype: u16, qclass: u16, interface: u32) -> Option<RecordLookup> {
         let fullname = CString::new(name).ok()?;
         let mut progress = Box::new(Progress::new(qtype));
         let context = progress.as_mut() as *mut Progress as *mut c_void;
@@ -563,7 +578,7 @@ impl RecordLookup {
             DNSServiceQueryRecord(
                 &mut service,
                 FLAG_RETURN_INTERMEDIATES,
-                0,
+                interface,
                 fullname.as_ptr(),
                 qtype,
                 qclass,
@@ -583,8 +598,8 @@ impl RecordLookup {
         Some(lookup)
     }
 
-    async fn finish(mut self, timeout: Duration) -> Answer {
-        let mut deadline = pin!(tokio::time::sleep(timeout));
+    async fn finish(mut self, deadline: Instant) -> Answer {
+        let mut deadline = pin!(tokio::time::sleep_until(deadline));
         loop {
             let Some(fd) = self.fd.as_ref() else { return Answer::failure() };
             tokio::select! {
@@ -675,7 +690,7 @@ impl Progress {
         match error {
             NO_ERROR => {
                 let Some(name) = wire(name) else { return };
-                let record = Record { name, rrtype, rrclass, ttl, rdata: rdata.to_vec() };
+                let record = Record { name, rrtype, rrclass, ttl: ttl.min(MAX_TTL), rdata: rdata.to_vec() };
                 if !added {
                     self.records.retain(|r| !r.same(&record));
                 } else if self.records.len() < MAX_RECORDS && !self.records.iter().any(|r| r.same(&record)) {
@@ -743,7 +758,7 @@ mod tests {
     }
 
     fn cname(name: &str, target: &str) -> Record {
-        Record { name: wire(name).unwrap(), rrtype: TYPE_CNAME, rrclass: 1, ttl: 300, rdata: wire(target).unwrap() }
+        Record { name: wire(name).unwrap(), rrtype: TYPE_CNAME, rrclass: 1, ttl: MAX_TTL, rdata: wire(target).unwrap() }
     }
 
     /// The labels of a possibly compressed name at `at`, and where it ends there.
@@ -852,6 +867,15 @@ mod tests {
         assert_eq!(answers(&reply).len(), 8);
         assert_eq!(&reply[reply.len() - 11..reply.len() - 6], &[0, 0, 41, 0x10, 0x00], "OPT offering 4096");
         assert_eq!(reply[11], 1);
+    }
+
+    #[test]
+    fn answers_are_kept_for_half_a_minute_at_most() {
+        let mut p = Progress::new(1);
+        p.add(FLAG_ADD, NO_ERROR, "a.test.", 1, 1, &[10, 0, 0, 1], 3600);
+        p.add(FLAG_ADD, NO_ERROR, "a.test.", 1, 1, &[10, 0, 0, 2], 5);
+        let ttls: Vec<u32> = p.answer(true).records.iter().map(|r| r.ttl).collect();
+        assert_eq!(ttls, [MAX_TTL, 5]);
     }
 
     #[test]

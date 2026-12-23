@@ -23,6 +23,7 @@ use crate::proxy::capture::{Action, Assembler, Flag};
 use crate::proxy::dns;
 use crate::proxy::flow;
 use crate::proxy::host::{Close, Datagram, Level};
+use crate::proxy::route;
 use crate::proxy::upstream;
 use crate::proxy::{Ctx, UdpDestination};
 
@@ -129,6 +130,11 @@ struct Peers {
     names: HashMap<(IpAddr, u16), Name>,
     /// Bytes each way per far end, in the order first seen.
     traffic: Vec<Traffic>,
+    /// The tunnel each address is reached through, 0 for none: asked of the routing table
+    /// once per address, and again after a send to it failed.
+    tunnels: HashMap<IpAddr, u32>,
+    /// The interface the socket is bound to, 0 for none.
+    bound: u32,
 }
 
 /// A far end as the app named it, which replies carry, and as records show it: the flow's
@@ -268,7 +274,11 @@ async fn send(ctx: &Ctx, destination: &UdpDestination, socket: &UdpSocket, peers
         (SocketAddr::V4(v4), Ok(SocketAddr::V6(_))) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
         _ => target,
     };
-    match socket.send_to(&datagram.data, to).await {
+    let sent = match follow_route(socket, peers, target.ip(), to.is_ipv6()) {
+        Ok(()) => socket.send_to(&datagram.data, to).await,
+        Err(e) => Err(e),
+    };
+    match sent {
         Ok(_) => {
             let length = datagram.data.len();
             {
@@ -282,10 +292,32 @@ async fn send(ctx: &Ctx, destination: &UdpDestination, socket: &UdpSocket, peers
             }
         }
         Err(e) => {
+            locked(peers).tunnels.remove(&target.ip());
             ctx.shared.stats().datagrams_dropped += 1;
             ctx.log(Level::Debug, &format!("flow #{id} send to {}:{} failed: {e}", datagram.host, datagram.port));
         }
     }
+}
+
+/// Binds the socket to the tunnel that leads to `address`, or to no interface. A flow's far
+/// ends are nearly always reached the same way, so this seldom changes anything.
+fn follow_route(socket: &UdpSocket, peers: &Mutex<Peers>, address: IpAddr, v6: bool) -> io::Result<()> {
+    let mut peers = locked(peers);
+    let interface = match peers.tunnels.get(&address) {
+        Some(interface) => *interface,
+        None => {
+            let interface = route::tunnel_to(address).map_or(0, |tunnel| tunnel.index);
+            if peers.tunnels.len() < MAX_PEERS {
+                peers.tunnels.insert(address, interface);
+            }
+            interface
+        }
+    };
+    if peers.bound != interface {
+        route::bind(socket, v6, interface)?;
+        peers.bound = interface;
+    }
+    Ok(())
 }
 
 /// The host a datagram goes to: the one it names, or the flow's name when it names the
