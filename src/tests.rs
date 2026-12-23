@@ -467,8 +467,8 @@ fn an_h2_upstream_hands_both_sessions_over_after_the_handshakes() {
     assert!(run.events().is_empty());
 
     let Run { conn, mut app, mut origin, .. } = run;
-    let Ok(sessions) = conn.into_h2() else { panic!("not handed over") };
-    let H2Sessions { app: session_app, upstream: session_upstream, app_received, upstream_received, to_app, to_upstream, app_negotiated, upstream_negotiated } = sessions;
+    let Ok(sessions) = Box::new(conn).into_h2() else { panic!("not handed over") };
+    let H2Sessions { app: session_app, upstream: session_upstream, app_received, upstream_received, to_app, to_upstream, app_negotiated, upstream_negotiated } = *sessions;
     assert!(to_app.is_empty() && to_upstream.is_empty(), "the caller took everything");
     assert_eq!((app_negotiated.alpn, upstream_negotiated.alpn), (2, 2));
     assert_eq!(app_negotiated.group, X25519MLKEM768);
@@ -524,7 +524,7 @@ fn an_upstream_without_h2_is_relayed_here_as_http11() {
     assert_eq!(run.app.alpn_protocol(), Some(&b"http/1.1"[..]));
     assert!(!run.conn.is_h2());
     assert!(run.origin.received.starts_with(b"GET / HTTP/1.1\r\n"), "relayed by the connection");
-    assert!(run.conn.into_h2().is_err());
+    assert!(Box::new(run.conn).into_h2().is_err());
 }
 
 #[test]
@@ -541,7 +541,7 @@ fn an_h2_only_hello_is_interceptable_when_h2_is_relayed() {
     run.settle();
     assert_eq!(run.origin.offered_alpn, vec![b"h2".to_vec()]);
     assert_eq!(run.app.alpn_protocol(), Some(&b"h2"[..]));
-    assert!(run.conn.into_h2().is_ok());
+    assert!(Box::new(run.conn).into_h2().is_ok());
 }
 
 #[test]

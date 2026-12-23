@@ -765,9 +765,6 @@ impl Ctx {
         if let Some(reason) = locked(&self.bypass).reason(name) {
             return Decision::Bypassed(reason);
         }
-        if self.low_on_memory() {
-            return Decision::LowMemory;
-        }
         // Last, so that only a connection that would be decrypted starts a new session.
         if !self.capture_continues() {
             return Decision::SessionOver;
@@ -775,19 +772,22 @@ impl Ctx {
         Decision::Intercept
     }
 
-    pub fn low_on_memory(&self) -> bool {
+    fn low_on_memory(&self) -> bool {
         (self.available)().is_some_and(|a| a < self.thresholds().decrypt_floor)
     }
 
-    /// A decrypt slot: at once, or after waiting for one to be given back.
+    /// A decrypt slot: at once, or after waiting for one to be given back or for memory.
     pub async fn decrypt_slot(&self) -> Acquired {
         let shared = &self.shared;
         let acquired = self
             .slots
-            .acquire(|flow| {
-                let now = Instant::now();
-                shared.flows().get(&flow).map(|slot| now.saturating_duration_since(slot.last_active))
-            })
+            .acquire(
+                |flow| {
+                    let now = Instant::now();
+                    shared.flows().get(&flow).map(|slot| now.saturating_duration_since(slot.last_active))
+                },
+                || self.low_on_memory(),
+            )
             .await;
         if !matches!(acquired, Acquired::Slot(_, None)) {
             shared.stats().slot_waits += 1;
@@ -822,14 +822,13 @@ impl Ctx {
 
     /// Returns once the process has headroom above the read floor.
     pub async fn wait_for_headroom(&self) {
-        let floor = self.thresholds().read_floor;
-        let mut paused = false;
-        while (self.available)().is_some_and(|a| a < floor) {
-            paused = true;
-            tokio::time::sleep(memory::HEADROOM_POLL).await;
+        if !self.reads_held() {
+            return;
         }
-        if paused {
-            self.shared.stats().headroom_pauses += 1;
+        self.shared.stats().headroom_pauses += 1;
+        let until = tokio::time::Instant::now() + memory::HEADROOM_HOLD;
+        while self.reads_held() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(memory::HEADROOM_POLL).await;
         }
     }
 

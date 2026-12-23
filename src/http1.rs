@@ -142,6 +142,14 @@ impl Http1 {
             && !self.upgraded
     }
 
+    /// Bytes still to come of the request body being read, as far as its framing says.
+    pub(crate) fn request_body_left(&self) -> u64 {
+        match self.request_phase {
+            Phase::Body(Body::Length(left) | Body::Chunked(ChunkState::Data(left))) => left,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn is_unparsed(&self) -> bool {
         self.request_phase == Phase::Unparsed || self.response_phase == Phase::Unparsed
     }
@@ -466,6 +474,18 @@ mod tests {
 
     fn body(h: &Http1, kind: EventKind) -> Vec<u8> {
         h.events.iter().filter(|e| e.kind == kind).flat_map(|e| e.data.clone()).collect()
+    }
+
+    #[test]
+    fn says_how_much_of_a_request_body_is_still_to_come() {
+        let mut h = Http1::new(Capture::None);
+        assert_eq!(h.request_body_left(), 0);
+        h.observe_request(b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc");
+        assert_eq!(h.request_body_left(), 7);
+        h.observe_request(b"defghij");
+        assert_eq!(h.request_body_left(), 0);
+        h.observe_request(b"POST /u HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabcdef");
+        assert_eq!(h.request_body_left(), 10);
     }
 
     #[test]

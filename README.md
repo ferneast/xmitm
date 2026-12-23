@@ -51,24 +51,24 @@ datagrams, each with its far end. Everything else happens in the library:
 - **A byte budget.** The proxy reads a flow only within a process-wide budget of bytes
   in memory, counted where the bytes really are: read and not yet written, or TLS
   output the host has not released yet. Capture copies wait in a queue of their own,
-  bounded in bytes. Reads pause while the headroom below the process's memory limit
-  is under a threshold, except a decrypted connection's reads from the app, which carry
-  the acknowledgements that let data to the app go; new connections are only forwarded
-  when headroom is low. The thresholds
-  are derived from the limit the system reports for the process, or from
+  bounded in bytes. While the headroom below the process's memory limit is under a
+  threshold, each read waits up to a quarter of a second for it to come back, except an
+  HTTP/2 connection's reads from the app, which carry the acknowledgements that let data
+  to the app go. The wait is bounded because what the open connections themselves hold
+  does not come back by waiting. The thresholds are derived from the limit the system reports for the process, or from
   `memoryLimitMiB` where the system enforces none (macOS), and each can be set
   outright.
 - **A bounded number of decrypted connections.** An idle decrypted connection keeps
   its memory until it closes, so the number decrypted at once scales with the memory
-  limit (16 at 15 MiB). A connection that finds every slot taken waits up to two
-  seconds, and meanwhile the decrypted connection quiet longest (at least five seconds)
+  limit (48 at 15 MiB). A connection that finds every slot taken, or little headroom
+  left, waits up to two seconds, and meanwhile the decrypted connection quiet longest (at least five seconds)
   that has finished an exchange and has no other in progress (on HTTP/2, a stream the
   client reset or the server failed counts as finished) is closed the way a server
   closes an idle keep-alive connection: close_notify on HTTP/1.1, GOAWAY on HTTP/2. An
   HTTP/2 connection the app has not ended half a second after GOAWAY, as an app the
   system suspended in the background does not, is cut. A connection opened ahead of
   its first request is never closed this way. A connection
-  still without a slot is passed through, and logged and recorded as such.
+  still without a slot, or without headroom, is passed through, and logged and recorded as such.
 - **Zero-copy in both directions.** A read buffer can be lent to the proxy and is
   released through a callback when the proxy is done with it; a written buffer stays
   the proxy's until the host releases it.
@@ -143,7 +143,7 @@ keys and values of the wrong type are ignored.
 | `memoryLimitMiB` | The memory limit thresholds are derived from where the system reports none; headroom is counted below it. Ignored where the system has a limit. | 15 MiB assumed |
 | `forwardInFlightKiB` | The byte budget. | derived from the memory limit |
 | `maxDecrypts` | Connections decrypted at once. | derived from the memory limit |
-| `decryptFloorMiB`, `readFloorMiB` | Headroom below which new connections are not decrypted, and reads pause. | derived from the memory limit |
+| `decryptFloorMiB`, `readFloorMiB` | Headroom below which new connections wait before they are decrypted, and reads are held back. | derived from the memory limit |
 | `leafCertificates` | Leaf certificates kept signed. | 64 |
 | `sendBufferKiB` | `SO_SNDBUF` of upstream sockets. | 1024 |
 | `workerThreads` | Runtime threads, 1 to 8. | 2 |

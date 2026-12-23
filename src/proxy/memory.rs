@@ -8,12 +8,11 @@ pub const MEBIBYTE: usize = 1 << 20;
 /// running iOS 27.3; a device with another limit gets every threshold scaled by the
 /// same ratio.
 pub const REFERENCE_LIMIT: usize = 15 * MEBIBYTE;
-/// Connections decrypted at once under the reference limit. Uploads bound it: a
-/// decrypted HTTP/1.1 connection sending a body holds the output of a whole host read
-/// (up to 256 KiB) until it is written, so 32 connections each sending 1 MiB peaked at
-/// 9.6 to 13.1 MiB and 24 at 11.5, against 8.6 for 16. HTTP/2 flow control bounds the
-/// rest: 32 slow readers stayed under 10.2 MiB (iPhone 16, iOS 27.3).
-const REFERENCE_DECRYPTS: usize = 16;
+/// Connections decrypted at once under the reference limit. 48 connections peaked at 11.8
+/// to 13.4 MiB while each sent 1 MiB over HTTP/1.1, and at 13.1 with four HTTP/2 downloads
+/// each, 6 MiB of headroom left once those ran. With 64, the same downloads left 2 MiB,
+/// where every read waits (iPhone 16, iOS 27.3).
+const REFERENCE_DECRYPTS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
@@ -21,10 +20,11 @@ pub struct Thresholds {
     pub limit: usize,
     /// Bytes connections may hold in memory at once (the byte budget).
     pub in_flight: usize,
-    /// Below this much headroom a new connection is passed through even when its host is
-    /// on the decrypt list.
+    /// Below this much headroom a new connection waits before it is decrypted, and is
+    /// passed through if memory does not come back meanwhile.
     pub decrypt_floor: usize,
-    /// Below this much headroom connections stop reading until memory comes back.
+    /// Below this much headroom each read waits for memory to come back, up to
+    /// `HEADROOM_HOLD`.
     pub read_floor: usize,
     /// Connections decrypted at once.
     pub max_decrypts: usize,
@@ -95,6 +95,10 @@ pub fn available_under(limit: usize) -> Available {
 
 /// How often a paused connection looks at the headroom again.
 pub const HEADROOM_POLL: Duration = Duration::from_millis(50);
+/// The longest a read waits for headroom. What is on its way through is gone by then; what
+/// the open connections themselves hold is not, and reads that waited for that would stop
+/// every connection for good.
+pub const HEADROOM_HOLD: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
@@ -187,20 +191,20 @@ mod tests {
         let reference = Thresholds::new(None);
         assert_eq!(reference.in_flight, 2 * MEBIBYTE);
         assert_eq!(reference.decrypt_floor, 4 * MEBIBYTE);
-        assert_eq!(reference.max_decrypts, 16);
+        assert_eq!(reference.max_decrypts, 48);
         let double = Thresholds::new(Some(30 * MEBIBYTE));
         assert_eq!(double.in_flight, 4 * MEBIBYTE);
         assert_eq!(double.read_floor, 4 * MEBIBYTE);
-        assert_eq!(double.max_decrypts, 32);
-        assert_eq!(Thresholds::new(Some(MEBIBYTE)).max_decrypts, 1);
+        assert_eq!(double.max_decrypts, 96);
+        assert_eq!(Thresholds::new(Some(MEBIBYTE)).max_decrypts, 3);
         assert_eq!(Thresholds::new(Some(0)), reference);
     }
 
     #[test]
     fn explicit_values_replace_the_scaled_ones() {
-        let overrides = Overrides { max_decrypts: Some(64), read_floor: Some(32 * MEBIBYTE), ..Overrides::default() };
+        let overrides = Overrides { max_decrypts: Some(500), read_floor: Some(32 * MEBIBYTE), ..Overrides::default() };
         let t = Thresholds::new(Some(256 * MEBIBYTE)).overridden(&overrides);
-        assert_eq!((t.max_decrypts, t.read_floor), (64, 32 * MEBIBYTE));
+        assert_eq!((t.max_decrypts, t.read_floor), (500, 32 * MEBIBYTE));
         assert_eq!(t.decrypt_floor, Thresholds::new(Some(256 * MEBIBYTE)).decrypt_floor);
     }
 

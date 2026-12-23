@@ -429,7 +429,8 @@ async fn tls(
     held: Held,
 ) {
     let id = flow.id;
-    let mut conn = Conn::new(&engine);
+    // Boxed: the futures below pass it on, and each would keep room for its 5 KiB.
+    let mut conn = Box::new(Conn::new(&engine));
     let _ = conn.feed(Side::App, &first);
     drop((first, held));
     if !read_hello(ctx, flow, &mut conn).await {
@@ -468,16 +469,13 @@ async fn tls(
     close(ctx, flow, graceful);
 }
 
-/// The decision, and for an `Intercept` the decrypt slot it holds. A connection that
-/// waited for its slot is checked for memory again, as other connections may have taken
-/// it meanwhile.
+/// The decision, and for an `Intercept` the decrypt slot it holds.
 async fn admit(ctx: &Ctx, hello: &Hello, target: &str) -> (Decision, Option<Permit>) {
     let decision = ctx.admit(hello, target);
     if decision != Decision::Intercept {
         return (decision, None);
     }
     match ctx.decrypt_slot().await {
-        Acquired::Slot(_, Some(_)) if ctx.low_on_memory() => (Decision::LowMemory, None),
         Acquired::Slot(permit, waited) => {
             if let Some(waited) = waited {
                 ctx.log(Level::Debug, &format!("decrypt slot after {}ms", waited.as_millis()));
@@ -487,6 +485,10 @@ async fn admit(ctx: &Ctx, hello: &Hello, target: &str) -> (Decision, Option<Perm
         Acquired::TimedOut(waited) => {
             ctx.log(Level::Debug, &format!("no decrypt slot after {}ms", waited.as_millis()));
             (Decision::Busy, None)
+        }
+        Acquired::LowMemory(waited) => {
+            ctx.log(Level::Debug, &format!("still low on memory after {}ms", waited.as_millis()));
+            (Decision::LowMemory, None)
         }
     }
 }
@@ -666,7 +668,7 @@ fn bypass_reason(outcome: &Outcome) -> Option<BypassReason> {
 async fn decrypt(
     ctx: &Arc<Ctx>,
     flow: &Flow,
-    mut conn: Conn,
+    mut conn: Box<Conn>,
     stream: TcpStream,
     target: &Target,
     server_name: String,
@@ -690,9 +692,9 @@ async fn decrypt(
         let registration = ctx.slots.register(id);
         let evictable = Some(registration.evictable.clone());
         if conn.is_h2() {
-            relay_h2(ctx, flow, conn, &server_name, reader, writer, capture.clone(), assembler, evictable).await
+            Box::pin(relay_h2(ctx, flow, conn, &server_name, reader, writer, capture.clone(), assembler, evictable)).await
         } else {
-            relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable).await
+            Box::pin(relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable)).await
         }
     };
 
@@ -758,7 +760,7 @@ async fn handshake(
     writer: &mut OwnedWriteHalf,
 ) -> bool {
     let id = flow.id;
-    let mut pacer = ReadPacer::new();
+    let mut pacer = ReadPacer::first_request();
     loop {
         let upstream_bound = take_all(conn, Side::Upstream);
         if !upstream_bound.is_empty() {
@@ -844,7 +846,7 @@ fn note_established(ctx: &Ctx, id: u64, conn: &Conn, assembler: Option<&mut Asse
 async fn relay_h2(
     ctx: &Arc<Ctx>,
     flow: &Flow,
-    conn: Conn,
+    conn: Box<Conn>,
     host: &str,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
@@ -885,9 +887,10 @@ async fn relay_h2(
 }
 
 enum Event {
-    /// The reader goes on once `ack` says the output of this chunk is written; false once
-    /// the relay has stopped.
-    Data(Side, Chunk, Held, oneshot::Sender<bool>),
+    /// The reader goes on once `ack` says the output of this chunk is written, and how much
+    /// more of a body is to come from its side; the sender is dropped once the relay has
+    /// stopped.
+    Data(Side, Chunk, Held, oneshot::Sender<u64>),
     End(Side),
     ReadFailed(Side, String),
     WriteFailed(Side, String),
@@ -899,7 +902,7 @@ type Events = mpsc::UnboundedSender<Event>;
 
 enum WriteItem {
     Data(Vec<u8>, Held),
-    Resume(oneshot::Sender<bool>),
+    Resume(oneshot::Sender<u64>, u64),
     Close,
 }
 
@@ -911,7 +914,7 @@ enum WriteItem {
 async fn relay_decrypted(
     ctx: &Ctx,
     flow: &Flow,
-    conn: Conn,
+    conn: Box<Conn>,
     reader: OwnedReadHalf,
     mut writer: OwnedWriteHalf,
     capture: Option<Arc<CaptureSession>>,
@@ -970,7 +973,7 @@ async fn relay_decrypted(
 struct Consumer<'a> {
     ctx: &'a Ctx,
     id: u64,
-    conn: Conn,
+    conn: Box<Conn>,
     events: mpsc::UnboundedReceiver<Event>,
     failures: mpsc::UnboundedReceiver<Event>,
     to_app: mpsc::UnboundedSender<WriteItem>,
@@ -1046,8 +1049,11 @@ impl Consumer<'_> {
                 // Fed to TLS: what is counted from here on is the output.
                 drop((data, held));
                 self.flush();
-                let other = if side == Side::App { &self.to_upstream } else { &self.to_app };
-                let _ = other.send(WriteItem::Resume(ack));
+                let (other, left) = match side {
+                    Side::App => (&self.to_upstream, self.conn.request_body_left()),
+                    Side::Upstream => (&self.to_app, 0),
+                };
+                let _ = other.send(WriteItem::Resume(ack, left));
                 !alive
             }
             Event::End(side) => {
@@ -1123,16 +1129,15 @@ impl Consumer<'_> {
 }
 
 async fn read_app(ctx: &Ctx, flow: &Flow, events: Events) {
-    let mut pacer = ReadPacer::new();
+    let mut pacer = ReadPacer::first_request();
     loop {
         ctx.wait_for_headroom().await;
         match flow.read(&pacer).await {
             Ok(Some((data, held))) => {
                 pacer.record(data.len());
                 ctx.record_app_read(flow.id, data.len());
-                if !deliver(&events, Side::App, data, held).await {
-                    return;
-                }
+                let Some(left) = deliver(&events, Side::App, data, held).await else { return };
+                pacer.expect(left);
             }
             Ok(None) => {
                 let _ = events.send(Event::End(Side::App));
@@ -1153,7 +1158,7 @@ async fn read_upstream(ctx: &Ctx, flow: u64, reader: &OwnedReadHalf, events: Eve
             Ok(Some(data)) => {
                 let held = ctx.shared.budget.charge(data.capacity());
                 ctx.record_server_read(flow, data.len());
-                if !deliver(&events, Side::Upstream, Chunk::Owned(data), held).await {
+                if deliver(&events, Side::Upstream, Chunk::Owned(data), held).await.is_none() {
                     return;
                 }
             }
@@ -1169,22 +1174,22 @@ async fn read_upstream(ctx: &Ctx, flow: u64, reader: &OwnedReadHalf, events: Eve
     }
 }
 
-/// Returns once the chunk's output for the other side is written; false once the relay
-/// has stopped.
-async fn deliver(events: &Events, side: Side, data: Chunk, held: Held) -> bool {
+/// Returns once the chunk's output for the other side is written, with how much more of a
+/// body is to come from this one; None once the relay has stopped.
+async fn deliver(events: &Events, side: Side, data: Chunk, held: Held) -> Option<u64> {
     let (ack, written) = oneshot::channel();
     if events.send(Event::Data(side, data, held, ack)).is_err() {
-        return false;
+        return None;
     }
-    written.await.unwrap_or(false)
+    written.await.ok()
 }
 
 async fn write_app(flow: &Flow, mut queue: mpsc::UnboundedReceiver<WriteItem>, failures: Events) {
     let mut failed = false;
     while let Some(item) = queue.recv().await {
         match item {
-            WriteItem::Resume(ack) => {
-                let _ = ack.send(true);
+            WriteItem::Resume(ack, left) => {
+                let _ = ack.send(left);
             }
             WriteItem::Data(data, held) => {
                 if failed {
@@ -1212,8 +1217,8 @@ async fn write_upstream(
     let mut failed = false;
     while let Some(item) = queue.recv().await {
         match item {
-            WriteItem::Resume(ack) => {
-                let _ = ack.send(true);
+            WriteItem::Resume(ack, left) => {
+                let _ = ack.send(left);
             }
             WriteItem::Data(data, held) => {
                 if failed {

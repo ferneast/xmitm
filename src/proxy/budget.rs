@@ -260,12 +260,26 @@ impl ReadPacer {
         ReadPacer { reservation: Self::HOLD_LIMIT }
     }
 
+    /// For the reads that bring a new connection's first request. The app sends it, with
+    /// as much of its body as fits, right behind the end of its TLS handshake, so these can
+    /// be full chunks: connections that start uploading together then queue for the budget
+    /// before they read rather than all exceed it at once.
+    pub fn first_request() -> ReadPacer {
+        ReadPacer { reservation: Self::CEILING }
+    }
+
     pub fn reservation(&self) -> usize {
         self.reservation
     }
 
     pub fn record(&mut self, bytes: usize) {
         self.reservation = bytes.clamp(Self::FLOOR, Self::CEILING);
+    }
+
+    /// The app is known to have this much more to send: the next read can bring all of it,
+    /// however little the last one did.
+    pub fn expect(&mut self, bytes: u64) {
+        self.reservation = self.reservation.max(bytes.min(Self::CEILING as u64) as usize);
     }
 
     /// None: hold the reservation until the read returns.
@@ -280,6 +294,28 @@ mod tests {
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+    }
+
+    #[test]
+    fn a_first_request_reserves_a_full_chunk_only_briefly() {
+        let mut pacer = ReadPacer::first_request();
+        assert_eq!((pacer.reservation(), pacer.hold_time()), (ReadPacer::CEILING, Some(ReadPacer::GRACE)));
+        pacer.record(700);
+        assert_eq!((pacer.reservation(), pacer.hold_time()), (ReadPacer::FLOOR, None));
+    }
+
+    #[test]
+    fn a_body_still_to_come_raises_the_reservation() {
+        let mut pacer = ReadPacer::new();
+        pacer.record(1500);
+        pacer.expect(0);
+        assert_eq!(pacer.reservation(), ReadPacer::FLOOR);
+        pacer.expect(100_000);
+        assert_eq!((pacer.reservation(), pacer.hold_time()), (100_000, Some(ReadPacer::GRACE)));
+        pacer.expect(u64::MAX);
+        assert_eq!(pacer.reservation(), ReadPacer::CEILING);
+        pacer.record(1500);
+        assert_eq!(pacer.reservation(), ReadPacer::FLOOR);
     }
 
     #[test]

@@ -2,13 +2,13 @@
 //!
 //! An idle decrypted connection keeps its memory until it closes, so the number decrypted
 //! at once is bounded (`Thresholds::max_decrypts`). A connection that finds every slot
-//! taken waits for one, up to `Options::slot_wait`, and meanwhile asks the decrypted
-//! connection that has been quiet longest, with no exchange in progress, to close, the
-//! way a server ends an idle keep-alive connection. Only a connection that has finished an
-//! exchange qualifies: an app that opens connections ahead of its requests sends the first
-//! request on each, and one closed before it would fail. Connections that close on their own
-//! free slots too: an app that closes one connection and opens the next at once finds
-//! the first still waiting for its server to close.
+//! taken, or memory low, waits for that to change, up to `Options::slot_wait`, and
+//! meanwhile asks the decrypted connection that has been quiet longest, with no exchange
+//! in progress, to close, the way a server ends an idle keep-alive connection. Only a
+//! connection that has finished an exchange qualifies: an app that opens connections ahead
+//! of its requests sends the first request on each, and one closed before it would fail.
+//! Connections that close on their own free slots too: an app that closes one connection
+//! and opens the next at once finds the first still waiting for its server to close.
 
 use std::collections::HashMap;
 use std::future::pending;
@@ -69,6 +69,8 @@ pub(crate) enum Acquired {
     /// With how long it waited, if it did.
     Slot(Permit, Option<Duration>),
     TimedOut(Duration),
+    /// A slot was free, but memory stayed low.
+    LowMemory(Duration),
 }
 
 /// Takes the connection off the list of those that can be asked to close.
@@ -106,30 +108,42 @@ impl Slots {
         Registration { slots: self, id, evictable }
     }
 
-    /// `quiet` says how long a flow has carried no data.
-    pub async fn acquire(&self, quiet: impl Fn(u64) -> Option<Duration>) -> Acquired {
-        if let Ok(permit) = self.semaphore.clone().try_acquire_owned() {
-            return Acquired::Slot(Permit(permit), None);
+    /// `quiet` says how long a flow has carried no data, `low_on_memory` whether another
+    /// decrypted connection has to wait for memory.
+    pub async fn acquire(
+        &self,
+        quiet: impl Fn(u64) -> Option<Duration>,
+        low_on_memory: impl Fn() -> bool,
+    ) -> Acquired {
+        let mut permit = self.semaphore.clone().try_acquire_owned().ok();
+        if !low_on_memory() {
+            if let Some(permit) = permit {
+                return Acquired::Slot(Permit(permit), None);
+            }
         }
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + self.wait;
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let acquire = self.semaphore.clone().acquire_owned();
         tokio::pin!(acquire);
-        let result = loop {
+        let ready = loop {
             self.ask_one(&quiet);
             let next = (tokio::time::Instant::now() + ASK_AGAIN).min(deadline);
             tokio::select! {
-                permit = &mut acquire => break permit.ok(),
+                granted = &mut acquire, if permit.is_none() => permit = granted.ok(),
                 () = tokio::time::sleep_until(next) => {}
             }
+            if permit.is_some() && !low_on_memory() {
+                break true;
+            }
             if tokio::time::Instant::now() >= deadline {
-                break None;
+                break false;
             }
         };
         self.waiting.fetch_sub(1, Ordering::AcqRel);
-        match result {
-            Some(permit) => Acquired::Slot(Permit(permit), Some(started.elapsed())),
+        match permit {
+            Some(permit) if ready => Acquired::Slot(Permit(permit), Some(started.elapsed())),
+            Some(_) => Acquired::LowMemory(started.elapsed()),
             None => Acquired::TimedOut(started.elapsed()),
         }
     }
@@ -168,7 +182,7 @@ mod tests {
     fn a_free_slot_is_taken_at_once() {
         let slots = Slots::new(1, Duration::from_millis(50), Duration::ZERO);
         runtime().block_on(async {
-            assert!(matches!(slots.acquire(|_| None).await, Acquired::Slot(_, None)));
+            assert!(matches!(slots.acquire(|_| None, || false).await, Acquired::Slot(_, None)));
         });
     }
 
@@ -176,9 +190,9 @@ mod tests {
     fn a_full_set_times_out_and_asks_nobody_busy() {
         let slots = Slots::new(1, Duration::from_millis(50), Duration::ZERO);
         runtime().block_on(async {
-            let Acquired::Slot(_held, _) = slots.acquire(|_| None).await else { panic!() };
+            let Acquired::Slot(_held, _) = slots.acquire(|_| None, || false).await else { panic!() };
             let registration = slots.register(1);
-            let Acquired::TimedOut(waited) = slots.acquire(|_| Some(Duration::from_secs(5))).await else { panic!() };
+            let Acquired::TimedOut(waited) = slots.acquire(|_| Some(Duration::from_secs(5)), || false).await else { panic!() };
             assert!(waited >= Duration::from_millis(50));
             assert!(!registration.evictable.asked.load(Ordering::Acquire), "a busy connection is not asked");
         });
@@ -188,8 +202,8 @@ mod tests {
     fn the_idle_connection_quiet_longest_is_asked_and_its_slot_taken() {
         let slots = Arc::new(Slots::new(2, Duration::from_secs(5), Duration::from_millis(100)));
         runtime().block_on(async {
-            let Acquired::Slot(first, _) = slots.acquire(|_| None).await else { panic!() };
-            let Acquired::Slot(second, _) = slots.acquire(|_| None).await else { panic!() };
+            let Acquired::Slot(first, _) = slots.acquire(|_| None, || false).await else { panic!() };
+            let Acquired::Slot(second, _) = slots.acquire(|_| None, || false).await else { panic!() };
             let older = slots.register(1);
             let newer = slots.register(2);
             let recent = slots.register(3);
@@ -200,7 +214,7 @@ mod tests {
             // The fresh one, quiet longest, has not finished an exchange yet.
             let quiet = |id: u64| Some(Duration::from_millis([0, 900, 500, 50, 2000][id as usize]));
             let closing = older.evictable.clone();
-            let (acquired, ()) = tokio::join!(slots.acquire(quiet), async move {
+            let (acquired, ()) = tokio::join!(slots.acquire(quiet, || false), async move {
                 closing.asked().await;
                 drop(first);
             });
@@ -213,10 +227,38 @@ mod tests {
     }
 
     #[test]
+    fn low_memory_makes_a_connection_wait_though_slots_are_free() {
+        let slots = Slots::new(8, Duration::from_secs(5), Duration::ZERO);
+        runtime().block_on(async {
+            let idle = slots.register(1);
+            idle.evictable.set_idle(true);
+            let closing = idle.evictable.clone();
+            let low = AtomicBool::new(true);
+            let (acquired, ()) = tokio::join!(
+                slots.acquire(|_| Some(Duration::from_secs(1)), || low.load(Ordering::Acquire)),
+                async {
+                    closing.asked().await;
+                    low.store(false, Ordering::Release);
+                }
+            );
+            assert!(matches!(acquired, Acquired::Slot(_, Some(_))));
+        });
+    }
+
+    #[test]
+    fn a_connection_that_only_lacks_memory_says_so_and_gives_its_slot_back() {
+        let slots = Slots::new(1, Duration::from_millis(50), Duration::ZERO);
+        runtime().block_on(async {
+            assert!(matches!(slots.acquire(|_| None, || true).await, Acquired::LowMemory(_)));
+            assert!(matches!(slots.acquire(|_| None, || false).await, Acquired::Slot(_, None)));
+        });
+    }
+
+    #[test]
     fn a_connection_that_declines_is_passed_over_for_the_next() {
         let slots = Arc::new(Slots::new(1, Duration::from_secs(5), Duration::ZERO));
         runtime().block_on(async {
-            let Acquired::Slot(held, _) = slots.acquire(|_| None).await else { panic!() };
+            let Acquired::Slot(held, _) = slots.acquire(|_| None, || false).await else { panic!() };
             let busy = slots.register(1);
             let idle = slots.register(2);
             busy.evictable.set_idle(true);
@@ -224,7 +266,7 @@ mod tests {
             let quiet = |id: u64| Some(Duration::from_millis(if id == 1 { 900 } else { 100 }));
             let (declining, closing) = (busy.evictable.clone(), idle.evictable.clone());
             let (acquired, (), ()) = tokio::join!(
-                slots.acquire(quiet),
+                slots.acquire(quiet, || false),
                 async move {
                     declining.asked().await;
                     declining.set_idle(false);

@@ -455,13 +455,12 @@ impl Conn {
     }
 
     /// Hands an established h2 connection over; gives the connection back otherwise.
-    #[allow(clippy::result_large_err)]
-    pub fn into_h2(mut self) -> Result<H2Sessions, Conn> {
+    pub fn into_h2(mut self: Box<Self>) -> Result<Box<H2Sessions>, Box<Conn>> {
         if !self.h2 || self.state != State::Established || self.app.is_none() || self.upstream.is_none() {
             return Err(self);
         }
         let (Some(app), Some(upstream)) = (self.app.take(), self.upstream.take()) else { unreachable!() };
-        Ok(H2Sessions {
+        Ok(Box::new(H2Sessions {
             app,
             upstream,
             app_received: std::mem::take(&mut self.app_received),
@@ -470,7 +469,7 @@ impl Conn {
             to_upstream: std::mem::take(&mut self.to_upstream),
             app_negotiated: self.app_negotiated,
             upstream_negotiated: self.upstream_negotiated,
-        })
+        }))
     }
 
     fn handshake_done(&self, side: Side) -> bool {
@@ -737,6 +736,11 @@ impl Conn {
     }
 
     // MARK: End of stream
+
+    /// Bytes of a request body the app has yet to send, as far as HTTP/1.1 framing says.
+    pub(crate) fn request_body_left(&self) -> u64 {
+        self.http.request_body_left()
+    }
 
     /// An established HTTP/1.1 connection that has finished an exchange, with no other in
     /// progress and nothing waiting to be written either way.

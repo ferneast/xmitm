@@ -223,6 +223,8 @@ struct Setup {
     slot_wait: Option<Duration>,
     min_idle: Option<Duration>,
     udp_idle: Option<Duration>,
+    /// Bytes of headroom the proxy sees; None for no limit.
+    available: Option<Arc<AtomicUsize>>,
 }
 
 impl Harness {
@@ -247,7 +249,10 @@ impl Harness {
         let defaults = Options::default();
         let options = Options {
             verifier,
-            available: Arc::new(|| None),
+            available: match setup.available {
+                Some(bytes) => Arc::new(move || Some(bytes.load(Ordering::SeqCst))),
+                None => Arc::new(|| None),
+            },
             slot_wait: setup.slot_wait.unwrap_or(defaults.slot_wait),
             min_idle: setup.min_idle.unwrap_or(defaults.min_idle),
             udp_idle: setup.udp_idle.unwrap_or(defaults.udp_idle),
@@ -1085,6 +1090,88 @@ fn decrypt_off_forwards_without_reading_the_hello() {
     let exchange = https_request(harness.open(None, port), &trusted_by_app, b"direct").unwrap();
     assert!(exchange.response.ends_with(&answer_for(b"direct")));
     assert_eq!((harness.stats().passed_through, harness.stats().decrypted), (0, 0));
+}
+
+#[test]
+fn a_connection_waits_for_memory_before_it_is_passed_through() {
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let trusted_by_app = origin_ca_copy(&upstream);
+    let port = keep_alive_origin(&upstream, ORIGIN_CN);
+    let available = Arc::new(AtomicUsize::new(3 << 20));
+    let harness = Harness::start(
+        "low-memory",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "decryptFloorMiB": 4, "readFloorMiB": 1 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            slot_wait: Some(Duration::from_secs(1)),
+            available: Some(available.clone()),
+            ..Setup::default()
+        },
+    );
+    let flow = harness.open(None, port);
+    let returning = thread::spawn({
+        let available = available.clone();
+        move || {
+            thread::sleep(Duration::from_millis(300));
+            available.store(8 << 20, Ordering::SeqCst);
+        }
+    });
+    let mut first = StreamOwned::new(app_client(&ca, &AppOptions::default()), flow);
+    assert_eq!(keep_alive_exchange(&mut first, b"one").unwrap(), answer_for(b"one"));
+    returning.join().unwrap();
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.slot_waits, stats.passed_low_memory), (1, 1, 0));
+
+    available.store(3 << 20, Ordering::SeqCst);
+    let mut second = StreamOwned::new(app_client(&trusted_by_app, &AppOptions::default()), harness.open(None, port));
+    assert_eq!(keep_alive_exchange(&mut second, b"direct").unwrap(), answer_for(b"direct"));
+    let stats = harness.stats();
+    assert_eq!((stats.decrypted, stats.slot_waits, stats.passed_low_memory, stats.passed_busy), (1, 2, 1, 0));
+}
+
+#[test]
+fn connections_go_on_though_memory_stays_low() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let upstream_h2 = origin_ca_copy(&upstream);
+    let port = keep_alive_origin(&upstream, ORIGIN_CN);
+    let h2_port = h2_origin(&runtime, &upstream_h2, ORIGIN_CN);
+    let available = Arc::new(AtomicUsize::new(8 << 20));
+    let harness = Harness::start(
+        "stays-low",
+        Setup {
+            config: serde_json::json!({ "decryptHosts": [HOST], "decryptFloorMiB": 4, "readFloorMiB": 2 }),
+            authority: Some(authority(&ca)),
+            upstream_ca: Some(upstream),
+            available: Some(available.clone()),
+            ..Setup::default()
+        },
+    );
+    let mut http1 = StreamOwned::new(app_client(&ca, &AppOptions::default()), harness.open(None, port));
+    assert_eq!(keep_alive_exchange(&mut http1, b"one").unwrap(), answer_for(b"one"));
+    let app = harness.open(None, h2_port);
+    runtime.block_on(async {
+        app.set_nonblocking(true).unwrap();
+        let app = tokio::net::UnixStream::from_std(app).unwrap();
+        let io = TlsStream::new(app, app_client(&ca, &AppOptions::default()), Vec::new(), Vec::new());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+        tokio::spawn(connection);
+        for round in 0..2 {
+            let request = Request::builder().uri(format!("https://{HOST}/download/20000")).body(Fixed::new(Vec::new(), None));
+            let response = tokio::time::timeout(Duration::from_secs(10), sender.send_request(request.unwrap()));
+            let body = response.await.expect("answered in time").unwrap().into_body();
+            assert_eq!(collect(body).await.unwrap().0.len(), 20000, "round {round}");
+            available.store(1 << 20, Ordering::SeqCst);
+        }
+    });
+    assert_eq!(keep_alive_exchange(&mut http1, b"two").unwrap(), answer_for(b"two"));
+    let stats = harness.stats();
+    assert_eq!(stats.decrypted, 2);
+    assert!(stats.headroom_pauses >= 2, "{} pauses", stats.headroom_pauses);
 }
 
 #[test]

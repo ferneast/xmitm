@@ -17,12 +17,13 @@ use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
 use crate::conn::H2Sessions;
 use crate::http1::{Capture, Event, EventKind};
 use crate::proxy::capture::{Assembler, CaptureSession};
 use crate::proxy::flow::{Flow, FlowIo};
+use crate::proxy::memory::HEADROOM_HOLD;
 use crate::proxy::slots::{self, Evictable};
 use crate::proxy::tls::TlsStream;
 use crate::proxy::Ctx;
@@ -62,7 +63,7 @@ pub struct Totals {
 pub async fn relay(
     ctx: Arc<Ctx>,
     flow: &Flow,
-    sessions: H2Sessions,
+    sessions: Box<H2Sessions>,
     stream: TcpStream,
     host: &str,
     mode: Capture,
@@ -102,16 +103,31 @@ pub async fn relay(
     }
 }
 
+/// The sessions over their transports. Boxed, and made outside the future that uses them:
+/// it would keep room for every place they pass through.
+#[allow(clippy::type_complexity)]
+fn streams(
+    ctx: &Arc<Ctx>,
+    flow: &Flow,
+    stream: TcpStream,
+    sessions: Box<H2Sessions>,
+) -> (Box<TlsStream<FlowIo, rustls::ServerConnection>>, Box<TlsStream<Upstream, rustls::ClientConnection>>) {
+    let sessions = *sessions;
+    let upstream = Upstream { stream, ctx: ctx.clone(), id: flow.id, pause: None, held_until: None };
+    (
+        Box::new(TlsStream::new(FlowIo::new(ctx.clone(), flow), sessions.app, sessions.app_received, sessions.to_app)),
+        Box::new(TlsStream::new(upstream, sessions.upstream, sessions.upstream_received, sessions.to_upstream)),
+    )
+}
+
 async fn run(
     ctx: Arc<Ctx>,
     flow: &Flow,
-    sessions: H2Sessions,
+    sessions: Box<H2Sessions>,
     stream: TcpStream,
     exchanges: &Arc<Exchanges>,
 ) -> (bool, String) {
-    let upstream = Upstream { stream, ctx: ctx.clone(), id: flow.id, pause: None };
-    let app = TlsStream::new(FlowIo::new(ctx.clone(), flow), sessions.app, sessions.app_received, sessions.to_app);
-    let upstream = TlsStream::new(upstream, sessions.upstream, sessions.upstream_received, sessions.to_upstream);
+    let (app, upstream) = streams(&ctx, flow, stream, sessions);
     let handshake = hyper::client::conn::http2::Builder::new(Spawn)
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
@@ -222,6 +238,8 @@ struct Upstream {
     ctx: Arc<Ctx>,
     id: u64,
     pause: Option<Pin<Box<Sleep>>>,
+    /// While a read is held: when it goes ahead without the headroom.
+    held_until: Option<Instant>,
 }
 
 impl AsyncRead for Upstream {
@@ -232,13 +250,19 @@ impl AsyncRead for Upstream {
                 ready!(pause.as_mut().poll(cx));
                 this.pause = None;
             }
-            if !this.ctx.reads_held() {
+            let now = Instant::now();
+            if !this.ctx.reads_held() || this.held_until.is_some_and(|until| until <= now) {
                 break;
+            }
+            if this.held_until.is_none() {
+                this.held_until = Some(now + HEADROOM_HOLD);
+                this.ctx.shared.stats().headroom_pauses += 1;
             }
             this.pause = Some(Box::pin(tokio::time::sleep(PAUSE)));
         }
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.stream).poll_read(cx, buf))?;
+        this.held_until = None;
         let read = buf.filled().len() - before;
         if read > 0 {
             this.ctx.record_server_read(this.id, read);
