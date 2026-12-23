@@ -788,6 +788,51 @@ fn the_ca_subject_is_its_common_name() {
     assert!(generate_ca(&"n".repeat(65)).is_err());
 }
 
+// DER object identifiers, tag and length included.
+const OID_P256: &[u8] = b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07";
+const OID_P384: &[u8] = b"\x06\x05\x2b\x81\x04\x00\x22";
+const OID_ECDSA_SHA256: &[u8] = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
+const OID_ECDSA_SHA384: &[u8] = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03";
+
+fn count(der: &[u8], oid: &[u8]) -> usize {
+    der.windows(oid.len()).filter(|w| *w == oid).count()
+}
+
+/// A CA as versions up to 0.4.0 made it.
+fn p256_ca() -> Ca {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = crate::ca::ca_params(CN).self_signed(&key).unwrap();
+    Ca { key: key.serialize_der(), cert: cert.der().to_vec() }
+}
+
+#[test]
+fn a_new_ca_is_p384_and_signs_p256_leaves() {
+    let ca = new_ca();
+    assert_eq!((count(&ca.cert, OID_P384), count(&ca.cert, OID_P256)), (1, 0));
+    // Named twice: inside the signed part and beside the signature.
+    assert_eq!((count(&ca.cert, OID_ECDSA_SHA384), count(&ca.cert, OID_ECDSA_SHA256)), (2, 0));
+
+    let leaf = LeafMinter::new(&ca.key, CN, 1, &provider()).unwrap().certified_key(HOST).unwrap();
+    let leaf = leaf.cert[0].as_ref();
+    assert_eq!((count(leaf, OID_P256), count(leaf, OID_P384)), (1, 0));
+    assert_eq!((count(leaf, OID_ECDSA_SHA384), count(leaf, OID_ECDSA_SHA256)), (2, 0));
+}
+
+#[test]
+fn a_p256_ca_from_an_earlier_version_still_serves() {
+    let ca = p256_ca();
+    assert_eq!((count(&ca.cert, OID_P256), count(&ca.cert, OID_ECDSA_SHA256)), (1, 2));
+    let engine = engine(&ca);
+    let mut app = app_client(&ca, &AppOptions::default());
+    app.writer().write_all(b"GET /old HTTP/1.1\r\nHost: origin.test\r\n\r\n").unwrap();
+    let mut run = Run::new(&engine, app, Origin::new(&ca, vec![b"http/1.1"]));
+    run.step();
+    run.conn.intercept(Capture::HeadsAndBodies).unwrap();
+    run.settle();
+    assert_eq!(run.app_error, None);
+    assert!(run.origin.received.starts_with(b"GET /old HTTP/1.1\r\n"));
+}
+
 /// The C interface end to end: a CA, a proxy with C callbacks, a flow whose upstream
 /// refuses, and no callback once stop returns.
 #[test]

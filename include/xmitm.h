@@ -166,7 +166,7 @@ typedef struct {
     char host[96]; // what the app connected to: log it at debug level only
 } XmitmConnectionInfo;
 
-// Generates a P-256 CA whose subject is common_name alone (1 to 64 bytes). Writes its
+// Generates a P-384 CA whose subject is common_name alone (1 to 64 bytes). Writes its
 // private key (PKCS#8 DER) and certificate (DER), and their lengths. Returns 0, -2 if a
 // buffer is too small (the lengths are still written), or -1.
 int32_t xmitm_ca_generate(const char *common_name, uint8_t *key_out, size_t key_cap, size_t *key_len,

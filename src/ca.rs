@@ -1,8 +1,10 @@
 //! The certificate authority and the leaf certificates it signs on demand.
 //!
 //! The CA's subject is its common name alone, so the engine can rebuild the issuer
-//! from the private key and that name without parsing the CA certificate. Every leaf
-//! shares one P-256 key: a cache miss costs one ECDSA signature.
+//! from the private key and that name without parsing the CA certificate. A new CA has
+//! a P-384 key, the smallest elliptic curve Apple's root program still takes for one; a
+//! P-256 CA made by an earlier version keeps working. Every leaf shares one P-256 key,
+//! and a cache miss costs one signature by the CA.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-    IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber, PKCS_ECDSA_P256_SHA256,
+    IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use rustls::crypto::{CryptoProvider, SecureRandom};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -48,7 +50,7 @@ fn random_serial(random: &dyn SecureRandom) -> Result<SerialNumber, String> {
     Ok(SerialNumber::from_slice(&bytes))
 }
 
-fn ca_params(common_name: &str) -> CertificateParams {
+pub(crate) fn ca_params(common_name: &str) -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, common_name);
@@ -68,7 +70,7 @@ pub fn generate_ca(common_name: &str, provider: &CryptoProvider) -> Result<Gener
     if common_name.is_empty() || common_name.len() > MAX_COMMON_NAME {
         return Err("the common name must be 1 to 64 bytes".into());
     }
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| format!("ca key: {e}"))?;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(|e| format!("ca key: {e}"))?;
     let mut params = ca_params(common_name);
     let now = now();
     params.not_before = date(now - BACKDATE)?;

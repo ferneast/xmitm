@@ -110,9 +110,10 @@ datagrams, each with its far end. Everything else happens in the library:
   [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier)
   (Security.framework on Apple platforms), so the result matches what the client itself
   would conclude, enterprise roots included.
-- **Signs leaf certificates on demand** from a P-256 CA the host supplies. Every leaf
-  shares one key and names a single host; leaves are short-lived, carry random serial
-  numbers and are cached (LRU).
+- **Signs leaf certificates on demand** from the CA the host supplies: P-384 as
+  `xmitm_ca_generate` makes it, or the P-256 one an earlier version made. Every leaf
+  shares one P-256 key and names a single host; leaves are short-lived, carry random
+  serial numbers and are cached (LRU).
 - **Frames HTTP/1.1 for capture.** Request and response heads and bodies (transfer
   coding removed, content coding kept) are captured. The bytes relayed between client
   and server are never altered. Framing stops after a protocol switch.
