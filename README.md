@@ -129,7 +129,9 @@ datagrams, each with its far end. Everything else happens in the library:
   connection closes that flow only.
 
 With HTTP/2 turned off, an h2-capable client is offered HTTP/1.1, and a client that
-offers only h2 is passed through.
+offers only h2 is passed through. So is a connection that begins like TLS with a
+ClientHello rustls refuses: one without `signature_algorithms`, say, or a protocol of the
+client's own whose records carry no TLS version. Both are recorded.
 
 ## Configuration
 

@@ -605,6 +605,9 @@ pub enum Flag {
     /// A connection record: passed through, as the app offered no protocol the proxy
     /// relays (its ALPN list is the record's protocol).
     UnsupportedProtocol,
+    /// A connection record: passed through, as it began like TLS but its ClientHello could
+    /// not be read. The host is what the app connected to.
+    UnreadableHandshake,
     /// A connection record: passed through, as the host is on the app's bypass list.
     Excluded,
     /// A connection record: the server asked for a client certificate and failed the
@@ -635,6 +638,7 @@ impl Flag {
             Flag::TooManyConnections => "tooManyConnections",
             Flag::LowMemory => "lowMemory",
             Flag::UnsupportedProtocol => "unsupportedProtocol",
+            Flag::UnreadableHandshake => "unreadableHandshake",
             Flag::Excluded => "excluded",
             Flag::ClientCertificateRequired => "clientCertificateRequired",
             Flag::NotHttp => "notHTTP",

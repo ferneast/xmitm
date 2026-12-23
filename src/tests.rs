@@ -561,6 +561,7 @@ fn an_h2_only_hello_is_passed_through_unchanged() {
     assert_eq!(conn.state(), State::Decide, "a refused intercept leaves the connection alone");
     conn.passthrough().unwrap();
     assert_eq!(conn.state(), State::Passthrough);
+    assert_eq!(conn.unreadable_hello(), None, "the caller asked for this passthrough");
     let mut out = vec![0u8; hello.len() + 10];
     let n = conn.take(Side::Upstream, &mut out);
     assert_eq!(&out[..n], &hello[..]);
@@ -578,6 +579,7 @@ fn bytes_that_are_not_tls_pass_through() {
     let mut out = [0u8; 64];
     let n = conn.take(Side::Upstream, &mut out);
     assert_eq!(&out[..n], request);
+    assert!(conn.unreadable_hello().is_some());
     assert!(conn.feed(Side::App, b"more").is_err(), "after a passthrough the caller relays");
 }
 

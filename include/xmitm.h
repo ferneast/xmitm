@@ -118,8 +118,8 @@ typedef struct {
     uint64_t slot_waits;   // connections that waited for a decrypt slot
     uint64_t evictions;    // idle decrypted connections closed for a waiting one
     // TLS connections passed through, by reason: every slot stayed taken, memory was low,
-    // the app offered no protocol the proxy relays, the host is in the bypass table for
-    // pinning, writing the capture session failed.
+    // the app offered no protocol the proxy relays or its ClientHello could not be read, the
+    // host is in the bypass table for pinning, writing the capture session failed.
     uint64_t passed_busy;
     uint64_t passed_low_memory;
     uint64_t passed_unsupported;

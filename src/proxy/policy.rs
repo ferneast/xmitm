@@ -213,6 +213,8 @@ pub enum Decision {
     Intercept,
     /// No server name, or an ALPN list without a protocol the proxy relays.
     NotInterceptable,
+    /// It began like TLS, but its ClientHello could not be read.
+    UnreadableHandshake,
     NotListed,
     /// The host is on the app's bypass list.
     Excluded,
@@ -231,6 +233,7 @@ impl Decision {
         match self {
             Decision::Intercept => "intercept",
             Decision::NotInterceptable => "notInterceptable",
+            Decision::UnreadableHandshake => "unreadableHandshake",
             Decision::NotListed => "notListed",
             Decision::Excluded => "excluded",
             Decision::Bypassed(reason) => reason.name(),

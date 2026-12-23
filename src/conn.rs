@@ -201,6 +201,8 @@ pub struct Conn {
     acceptor: Option<Acceptor>,
     accepted: Option<Accepted>,
     hello: Option<Hello>,
+    /// Why the app's first bytes could not be read as a ClientHello.
+    unreadable_hello: Option<String>,
     /// Every app byte fed before the decision, for a passthrough.
     raw_hello: Vec<u8>,
     /// App bytes that arrived while the upstream handshake ran.
@@ -253,6 +255,7 @@ impl Conn {
             acceptor: Some(Acceptor::default()),
             accepted: None,
             hello: None,
+            unreadable_hello: None,
             raw_hello: Vec::new(),
             app_backlog: Vec::new(),
             relay_h2: false,
@@ -292,6 +295,12 @@ impl Conn {
 
     pub fn hello(&self) -> Option<&Hello> {
         self.hello.as_ref()
+    }
+
+    /// Set when the connection went to `Passthrough` by itself: what the app sent is no
+    /// ClientHello, or one the TLS library refuses.
+    pub fn unreadable_hello(&self) -> Option<&str> {
+        self.unreadable_hello.as_deref()
     }
 
     pub fn error(&self) -> (ErrorKind, Option<&str>) {
@@ -338,6 +347,7 @@ impl Conn {
     fn feed_hello(&mut self, data: &[u8]) -> Result<(), Failure> {
         self.raw_hello.extend_from_slice(data);
         if self.raw_hello.len() > MAX_HELLO {
+            self.unreadable_hello = Some(format!("longer than {MAX_HELLO} bytes"));
             self.pass_through();
             return Ok(());
         }
@@ -350,7 +360,8 @@ impl Conn {
                 Ok(0) => break,
                 Ok(_) => {}
                 // Not TLS, or a record rustls will not buffer: leave it alone.
-                Err(_) => {
+                Err(e) => {
+                    self.unreadable_hello = Some(e.to_string());
                     self.pass_through();
                     return Ok(());
                 }
@@ -375,7 +386,8 @@ impl Conn {
                 self.state = State::Decide;
                 Ok(())
             }
-            Err(_) => {
+            Err((e, _)) => {
+                self.unreadable_hello = Some(e.to_string());
                 self.pass_through();
                 Ok(())
             }

@@ -438,7 +438,10 @@ async fn tls(
         flow.close(Close::Error);
         return;
     }
-    if conn.state() == State::Decide {
+    if let Some(why) = conn.unreadable_hello() {
+        ctx.log(Level::Debug, &format!("flow #{id} unreadable ClientHello: {why}"));
+        note_passthrough(ctx, target, &Hello::default(), Decision::UnreadableHandshake);
+    } else if conn.state() == State::Decide {
         if let Some(hello) = conn.hello().cloned() {
             let (decision, permit) = admit(ctx, &hello, &target.host).await;
             if let Some(permit) = permit {
@@ -521,6 +524,10 @@ fn note_passthrough(ctx: &Ctx, target: &Target, hello: &Hello, decision: Decisio
             Decision::NotInterceptable => {
                 stats.passed_unsupported += 1;
                 Some(Flag::UnsupportedProtocol)
+            }
+            Decision::UnreadableHandshake => {
+                stats.passed_unsupported += 1;
+                Some(Flag::UnreadableHandshake)
             }
             Decision::Excluded => {
                 stats.passed_excluded += 1;

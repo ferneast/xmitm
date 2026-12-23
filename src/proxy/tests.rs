@@ -1021,6 +1021,32 @@ fn other_protocols_are_forwarded_and_recorded_once() {
 }
 
 #[test]
+fn a_client_hello_that_cannot_be_read_is_passed_through_and_recorded_once() {
+    let ca = new_ca();
+    let port = echo_server();
+    let harness = Harness::start("unreadable-hello", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    // TLS 1.2 without extensions: no signature_algorithms.
+    let mut hello = vec![0x16, 3, 1, 0, 45, 1, 0, 0, 41, 3, 3];
+    hello.extend_from_slice(&[7; 32]);
+    hello.extend_from_slice(&[0, 0, 2, 0xc0, 0x2f, 1, 0]);
+    for _ in 0..2 {
+        let mut app = harness.open(None, port);
+        app.write_all(&hello).unwrap();
+        app.shutdown(Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        app.read_to_end(&mut received).unwrap();
+        assert_eq!(received, hello);
+    }
+    wait_until(|| harness.stats().active_flows == 0);
+    let stats = harness.stats();
+    assert_eq!((stats.passed_through, stats.passed_unsupported, stats.decrypted), (2, 2, 0));
+    let records = records(&harness.capture_directory());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["url"], format!("https://127.0.0.1:{port}"));
+    assert_eq!(records[0]["flags"], serde_json::json!(["unreadableHandshake"]));
+}
+
+#[test]
 fn a_server_that_speaks_first_is_forwarded_without_waiting_for_the_app() {
     let ca = new_ca();
     let port = greeting_server();
