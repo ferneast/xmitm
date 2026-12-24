@@ -27,6 +27,10 @@ pub(crate) struct Evictable {
     /// An exchange finished and no other is in progress, as the connection last saw it.
     idle: AtomicBool,
     asked: AtomicBool,
+    /// The host of a connection relayed byte for byte, which rewriting rules cannot reach.
+    relayed_host: Option<String>,
+    /// Rules cover that host now: the connection is to close once it is idle.
+    retired: AtomicBool,
     notify: Notify,
 }
 
@@ -35,7 +39,17 @@ impl Evictable {
         self.idle.store(idle, Ordering::Release);
     }
 
-    /// Returns once the connection is asked to close.
+    /// Has the connection close once idle.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Returns once the connection is asked to close, for a waiting one or as retired.
     pub async fn asked(&self) {
         self.notify.notified().await;
     }
@@ -102,10 +116,26 @@ impl Slots {
     }
 
     /// An established decrypted connection, not idle until its first exchange finishes.
-    pub fn register(&self, id: u64) -> Registration<'_> {
-        let evictable = Arc::new(Evictable { idle: AtomicBool::new(false), asked: AtomicBool::new(false), notify: Notify::new() });
+    /// `relayed_host` for one relayed byte for byte.
+    pub fn register(&self, id: u64, relayed_host: Option<String>) -> Registration<'_> {
+        let evictable = Arc::new(Evictable {
+            idle: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+            relayed_host,
+            retired: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
         self.lock().insert(id, evictable.clone());
         Registration { slots: self, id, evictable }
+    }
+
+    /// Has the connections relayed byte for byte whose host is `covered` close once idle.
+    pub fn retire(&self, covered: impl Fn(&str) -> bool) {
+        for evictable in self.lock().values() {
+            if evictable.relayed_host.as_deref().is_some_and(&covered) {
+                evictable.retire();
+            }
+        }
     }
 
     /// `quiet` says how long a flow has carried no data, `low_on_memory` whether another
@@ -191,7 +221,7 @@ mod tests {
         let slots = Slots::new(1, Duration::from_millis(50), Duration::ZERO);
         runtime().block_on(async {
             let Acquired::Slot(_held, _) = slots.acquire(|_| None, || false).await else { panic!() };
-            let registration = slots.register(1);
+            let registration = slots.register(1, None);
             let Acquired::TimedOut(waited) = slots.acquire(|_| Some(Duration::from_secs(5)), || false).await else { panic!() };
             assert!(waited >= Duration::from_millis(50));
             assert!(!registration.evictable.asked.load(Ordering::Acquire), "a busy connection is not asked");
@@ -204,10 +234,10 @@ mod tests {
         runtime().block_on(async {
             let Acquired::Slot(first, _) = slots.acquire(|_| None, || false).await else { panic!() };
             let Acquired::Slot(second, _) = slots.acquire(|_| None, || false).await else { panic!() };
-            let older = slots.register(1);
-            let newer = slots.register(2);
-            let recent = slots.register(3);
-            let fresh = slots.register(4);
+            let older = slots.register(1, None);
+            let newer = slots.register(2, None);
+            let recent = slots.register(3, None);
+            let fresh = slots.register(4, None);
             for registration in [&older, &newer, &recent] {
                 registration.evictable.set_idle(true);
             }
@@ -227,10 +257,24 @@ mod tests {
     }
 
     #[test]
+    fn only_connections_relayed_byte_for_byte_are_retired() {
+        let slots = Slots::new(4, Duration::ZERO, Duration::ZERO);
+        runtime().block_on(async {
+            let covered = slots.register(1, Some("a.test".into()));
+            let other = slots.register(2, Some("b.test".into()));
+            let by_exchange = slots.register(3, None);
+            slots.retire(|host| host == "a.test");
+            covered.evictable.asked().await;
+            assert!(covered.evictable.is_retired());
+            assert!(!other.evictable.is_retired() && !by_exchange.evictable.is_retired());
+        });
+    }
+
+    #[test]
     fn low_memory_makes_a_connection_wait_though_slots_are_free() {
         let slots = Slots::new(8, Duration::from_secs(5), Duration::ZERO);
         runtime().block_on(async {
-            let idle = slots.register(1);
+            let idle = slots.register(1, None);
             idle.evictable.set_idle(true);
             let closing = idle.evictable.clone();
             let low = AtomicBool::new(true);
@@ -259,8 +303,8 @@ mod tests {
         let slots = Arc::new(Slots::new(1, Duration::from_secs(5), Duration::ZERO));
         runtime().block_on(async {
             let Acquired::Slot(held, _) = slots.acquire(|_| None, || false).await else { panic!() };
-            let busy = slots.register(1);
-            let idle = slots.register(2);
+            let busy = slots.register(1, None);
+            let idle = slots.register(2, None);
             busy.evictable.set_idle(true);
             idle.evictable.set_idle(true);
             let quiet = |id: u64| Some(Duration::from_millis(if id == 1 { 900 } else { 100 }));

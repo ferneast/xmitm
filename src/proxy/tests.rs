@@ -24,13 +24,15 @@ use rustls::{ClientConnection, NamedGroup, ServerConfig, ServerConnection, Strea
 use serde_json::Value;
 
 use super::flow::{Chunk, HostBuffer, ReadResult};
-use super::h2::Spawn;
+use super::exchanges::Spawn;
 use super::tls::TlsStream;
 use super::host::{Close, Datagram, Host, Level, WriteBuffer};
 use super::{Authority, Destination, Options, Proxy, Shared, UdpDestination};
 use crate::ca::LeafMinter;
 use crate::engine::{generate_ca, provider};
 use crate::tests::{app_client, new_ca, roots, AppOptions, Ca, CN, HOST};
+
+mod rewriting;
 
 const ORIGIN_CN: &str = "xmitm origin CA";
 

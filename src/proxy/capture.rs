@@ -580,6 +580,11 @@ pub struct Record {
     /// When the response head was read from the server, counted from `started_at`.
     pub response_head_milliseconds: Option<u64>,
     pub duration_milliseconds: Option<u64>,
+    /// The rewriting rules applied, by name; the record's request is then the one sent on,
+    /// and its response the one the app was given.
+    pub rewritten_by: Option<Vec<String>>,
+    /// What the app asked for, when rules sent the request somewhere else.
+    pub original_url: Option<String>,
     pub flags: Vec<Flag>,
 }
 
@@ -591,6 +596,8 @@ pub enum Flag {
     Upgraded,
     /// The connection ended before the exchange did.
     Incomplete,
+    /// Rewriting rules applied to this exchange.
+    Rewritten,
     /// A connection record: the app refused the proxy's certificate, so the host's
     /// connections are passed through for the rest of the session.
     Pinned,
@@ -633,6 +640,7 @@ impl Flag {
             Flag::Truncated => "truncated",
             Flag::Upgraded => "upgraded",
             Flag::Incomplete => "incomplete",
+            Flag::Rewritten => "rewritten",
             Flag::Pinned => "pinned",
             Flag::UpstreamUntrusted => "upstreamUntrusted",
             Flag::TooManyConnections => "tooManyConnections",
@@ -688,6 +696,12 @@ impl Record {
         if let Some(ms) = self.duration_milliseconds {
             map.insert("durationMilliseconds".into(), json!(ms));
         }
+        if let Some(rules) = &self.rewritten_by {
+            map.insert("rewrittenBy".into(), json!(rules));
+        }
+        if let Some(url) = &self.original_url {
+            map.insert("originalURL".into(), json!(url));
+        }
         map.insert("flags".into(), Value::Array(self.flags.iter().map(|f| json!(f.name())).collect()));
         Value::Object(map)
     }
@@ -727,6 +741,13 @@ pub enum Action {
 
 struct Open {
     record: Record,
+}
+
+/// A request as rewriting rules sent it on.
+pub struct Sent {
+    pub head: Vec<u8>,
+    /// Where to, as `scheme://authority`; None for the server the app connected to.
+    pub server: Option<String>,
 }
 
 /// Turns one connection's framer events into body pieces and index records.
@@ -771,7 +792,60 @@ impl Assembler {
         if self.accepts_new_exchanges && !session.is_active() {
             self.accepts_new_exchanges = false;
         }
-        for action in self.consume(event, now) {
+        let actions = self.consume(event, now);
+        self.hand_over(session, actions);
+    }
+
+    /// The same for the head of a request rewriting rules apply to: `head` as the app sent
+    /// it, `sent` as it was sent on, None when it was not.
+    pub fn record_rewritten(
+        &mut self,
+        session: &CaptureSession,
+        sequence: u64,
+        head: Vec<u8>,
+        sent: Option<Sent>,
+        rules: Vec<String>,
+        now: SystemTime,
+    ) {
+        if self.accepts_new_exchanges && !session.is_active() {
+            self.accepts_new_exchanges = false;
+        }
+        let actions = self.consume_rewritten(sequence, head, sent, rules, now);
+        self.hand_over(session, actions);
+    }
+
+    pub fn consume_rewritten(
+        &mut self,
+        sequence: u64,
+        head: Vec<u8>,
+        sent: Option<Sent>,
+        rules: Vec<String>,
+        now: SystemTime,
+    ) -> Vec<Action> {
+        let asked = Head::parse(&head);
+        let host = self.host_of(&asked);
+        let asked_for = self.url_of(&asked, &host);
+        let (data, server) = match sent {
+            Some(sent) => (sent.head, sent.server),
+            None => (head, None),
+        };
+        let actions = self.consume(Event { kind: EventKind::RequestHead, sequence, status: 0, data: data.clone() }, now);
+        if let Some(entry) = self.open.get_mut(&sequence) {
+            let record = &mut entry.record;
+            // Listed under the host the app asked, wherever its request went.
+            record.host = host;
+            if let Some(server) = server {
+                record.url = format!("{server}{}", Head::parse(&data).target.as_deref().unwrap_or("/"));
+            }
+            record.original_url = Some(asked_for).filter(|url| *url != record.url);
+            record.rewritten_by = Some(rules);
+            record.flags.push(Flag::Rewritten);
+        }
+        actions
+    }
+
+    fn hand_over(&mut self, session: &CaptureSession, actions: Vec<Action>) {
+        for action in actions {
             let truncated = match &action {
                 Action::Append { record_id, .. } => Some(record_id.clone()),
                 Action::Record(_) => None,
@@ -792,13 +866,13 @@ impl Assembler {
                     return Vec::new();
                 }
                 let head = Head::parse(&event.data);
-                let host = head.header("host").map(host_without_port).unwrap_or_else(|| self.server_name.clone());
+                let host = self.host_of(&head);
                 let id = format!("{}-{}", self.connection_id, sequence);
                 let record = Record {
                     id: id.clone(),
                     started_at: now,
                     app: self.app.clone(),
-                    url: url(self.scheme, head.target.as_deref().unwrap_or(""), &self.authority(&host)),
+                    url: self.url_of(&head, &host),
                     host,
                     method: head.method.unwrap_or_default(),
                     status: None,
@@ -813,6 +887,8 @@ impl Assembler {
                     request_end_milliseconds: None,
                     response_head_milliseconds: None,
                     duration_milliseconds: None,
+                    rewritten_by: None,
+                    original_url: None,
                     flags: Vec::new(),
                 };
                 self.open.insert(sequence, Open { record });
@@ -860,6 +936,14 @@ impl Assembler {
         vec![Action::Append { record_id: id, file, data }]
     }
 
+    fn host_of(&self, head: &Head) -> String {
+        head.header("host").map(host_without_port).unwrap_or_else(|| self.server_name.clone())
+    }
+
+    fn url_of(&self, head: &Head, host: &str) -> String {
+        url(self.scheme, head.target.as_deref().unwrap_or(""), &self.authority(host))
+    }
+
     /// `host`, with the port when it is not the scheme's default.
     fn authority(&self, host: &str) -> String {
         let default = match self.scheme {
@@ -897,6 +981,8 @@ impl Assembler {
             request_end_milliseconds: None,
             response_head_milliseconds: None,
             duration_milliseconds: None,
+            rewritten_by: None,
+            original_url: None,
             flags: vec![flag],
         };
         record.finish(now);
@@ -924,6 +1010,11 @@ impl Assembler {
         entry.record.finish(now);
         vec![Action::Record(Box::new(entry.record))]
     }
+}
+
+/// The host a request names in the first bytes of its head, without a port.
+pub fn named_host(head: &[u8]) -> Option<String> {
+    Head::parse(head).header("host").map(host_without_port)
 }
 
 fn host_without_port(value: &str) -> String {

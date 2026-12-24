@@ -16,7 +16,7 @@ pub(crate) const ALPN_HTTP11: &[u8] = b"http/1.1";
 pub(crate) const ALPN_H2: &[u8] = b"h2";
 /// The application protocols the engine relays itself, as offered in ALPN.
 pub(crate) const RELAYED_HTTP11: &[&[u8]] = &[ALPN_HTTP11];
-/// The same when the caller relays HTTP/2 ([`crate::Conn::into_h2`]).
+/// The same when the caller relays HTTP/2 ([`crate::Conn::into_sessions`]).
 pub(crate) const RELAYED_WITH_H2: &[&[u8]] = &[ALPN_H2, ALPN_HTTP11];
 
 thread_local! {
@@ -82,6 +82,12 @@ pub fn generate_ca(common_name: &str) -> Result<GeneratedCa, String> {
 }
 
 impl Engine {
+    /// For a connection whose app offered nothing itself: plain HTTP a rule sends to a TLS
+    /// server.
+    pub(crate) fn client_config(&self) -> Arc<ClientConfig> {
+        self.shared.client_post_quantum.clone()
+    }
+
     /// Verifies upstream certificates with the operating system's trust store, so the
     /// result matches what the app itself would conclude, enterprise roots included.
     pub fn new(ca_key_pkcs8: &[u8], ca_common_name: &str, cache_capacity: usize) -> Result<Engine, String> {

@@ -323,7 +323,9 @@ dependencies = [
  "h2",
  "http",
  "http-body",
+ "httparse",
  "httpdate",
+ "itoa",
  "pin-project-lite",
  "smallvec",
  "tokio",
@@ -1099,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "xmitm"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "http",

@@ -396,6 +396,15 @@ impl FlowIo {
         }
     }
 
+    /// The same for a flow whose first bytes were read, and counted, already; `ended` when
+    /// the app closed after them.
+    pub fn resumed(ctx: Arc<Ctx>, flow: &Flow, chunk: Chunk, held: Held, ended: bool) -> FlowIo {
+        let mut io = FlowIo::new(ctx, flow);
+        io.chunk = Some((chunk, held)).filter(|(chunk, _)| !chunk.is_empty());
+        io.ended = ended;
+        io
+    }
+
     fn start_read(&mut self) -> Pending<Option<(Chunk, Held)>> {
         let (reservation, hold_time) = (self.pacer.reservation(), self.pacer.hold_time());
         Box::pin(read_flow(self.ctx.shared.clone(), self.id, reservation, hold_time))

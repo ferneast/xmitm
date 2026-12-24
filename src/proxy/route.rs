@@ -228,14 +228,15 @@ where
     T: Send + 'static,
     F: Future<Output = (T, bool)> + Send + 'static,
 {
-    // Multicast DNS asks the local network, never a tunnel.
-    let tunnel = if is_multicast_name(name) { None } else { default_tunnel() };
+    let tunnel = if is_local_name(name) { None } else { default_tunnel() };
     LOOKUPS.run(tunnel, make).await
 }
 
-fn is_multicast_name(name: &str) -> bool {
+/// Names a tunnel's resolver knows nothing of: multicast DNS asks the local network, and
+/// `localhost` is this device.
+fn is_local_name(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
-    name.rsplit('.').next().is_some_and(|label| label.eq_ignore_ascii_case("local"))
+    name.rsplit('.').next().is_some_and(|label| ["local", "localhost"].iter().any(|l| label.eq_ignore_ascii_case(l)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,8 +480,9 @@ mod tests {
     }
 
     #[test]
-    fn multicast_names_stay_on_the_local_network() {
-        assert!(is_multicast_name("printer.local") && is_multicast_name("Printer.LOCAL."));
-        assert!(!is_multicast_name("local.example.com") && !is_multicast_name("notlocal"));
+    fn local_names_are_not_asked_of_a_tunnel() {
+        assert!(is_local_name("printer.local") && is_local_name("Printer.LOCAL."));
+        assert!(is_local_name("localhost") && is_local_name("app.localhost."));
+        assert!(!is_local_name("local.example.com") && !is_local_name("notlocal"));
     }
 }

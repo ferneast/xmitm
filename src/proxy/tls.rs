@@ -1,6 +1,8 @@
-//! A rustls session over a byte stream, as hyper reads and writes it: what an HTTP/2
-//! connection runs on once its handshakes are done.
+//! A rustls session over a byte stream, as hyper reads and writes it: what a connection
+//! relayed exchange by exchange runs on once its handshakes are done. Also the adapter for
+//! the streams that carry no TLS.
 
+use std::future::poll_fn;
 use std::io::{self, BufRead, IoSlice, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -31,6 +33,25 @@ where
 {
     pub fn new(io: IO, session: C, received: Vec<u8>, unsent: Vec<u8>) -> TlsStream<IO, C> {
         TlsStream { io, session, received, received_at: 0, unsent, unsent_at: 0, transport_ended: false, close_sent: false }
+    }
+
+    pub fn session(&self) -> &C {
+        &self.session
+    }
+
+    /// Runs a new session's handshake to its end, for a caller that has to know what it
+    /// negotiated before it reads or writes.
+    pub async fn handshake(&mut self) -> io::Result<()> {
+        poll_fn(|cx| loop {
+            ready!(self.write_queued(cx))?;
+            if !self.session.is_handshaking() {
+                return Poll::Ready(Ok(()));
+            }
+            if ready!(self.read_ciphertext(cx))? == 0 {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+        })
+        .await
     }
 
     fn wants_write(&self) -> bool {
@@ -240,5 +261,68 @@ impl<IO: AsyncWrite + Unpin> Write for SyncIo<'_, '_, IO> {
             Poll::Ready(result) => result,
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
+    }
+}
+
+/// A tokio stream as hyper reads and writes it, and a hyper stream as tokio does.
+pub struct Compat<T>(pub T);
+
+/// What one read through [`Compat`] takes at most.
+const COMPAT_READ: usize = 16 * 1024;
+
+impl<T: AsyncRead + Unpin> hyper::rt::Read for Compat<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: hyper::rt::ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+        let mut space = [0u8; COMPAT_READ];
+        let limit = buf.remaining().min(COMPAT_READ);
+        let mut read = ReadBuf::new(&mut space[..limit]);
+        ready!(Pin::new(&mut self.0).poll_read(cx, &mut read))?;
+        buf.put_slice(read.filled());
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> hyper::rt::Write for Compat<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl<T: hyper::rt::Read + Unpin> AsyncRead for Compat<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut read = hyper::rt::ReadBuf::new(buf.initialize_unfilled());
+        ready!(Pin::new(&mut self.0).poll_read(cx, read.unfilled()))?;
+        let n = read.filled().len();
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: hyper::rt::Write + Unpin> AsyncWrite for Compat<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }

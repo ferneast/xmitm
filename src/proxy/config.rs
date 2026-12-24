@@ -146,6 +146,8 @@ pub struct Rules {
     pub bypass_hosts: Vec<String>,
     /// `captureSeconds`, in place of the configuration's.
     pub capture_window: Option<Duration>,
+    /// `rewriteRules`, as [`crate::proxy::rewrite::RewriteRules`] reads them.
+    pub rewrite_rules: Option<Value>,
 }
 
 impl Rules {
@@ -155,6 +157,7 @@ impl Rules {
             forward_only: map.get("decrypt").and_then(Value::as_bool) == Some(false),
             bypass_hosts: strings(map.get("bypassHosts")),
             capture_window: capture_window(&map),
+            rewrite_rules: map.get("rewriteRules").cloned(),
         }
     }
 }
@@ -219,13 +222,14 @@ mod tests {
 
     #[test]
     fn reads_the_rules_file() {
-        let rules = Rules::parse(br#"{"bypassHosts": ["bank.test", 1, "*.pay.test"], "decrypt": true, "captureSeconds": 600}"#);
+        let rules = Rules::parse(br#"{"bypassHosts": ["bank.test", 1, "*.pay.test"], "decrypt": true, "captureSeconds": 600, "rewriteRules": []}"#);
         assert_eq!(
             rules,
             Rules {
                 forward_only: false,
                 bypass_hosts: vec!["bank.test".into(), "*.pay.test".into()],
                 capture_window: Some(Duration::from_secs(600)),
+                rewrite_rules: Some(Value::Array(Vec::new())),
             }
         );
         assert!(Rules::parse(br#"{"decrypt": false}"#).forward_only);

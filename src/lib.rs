@@ -26,7 +26,7 @@ mod proxy;
 mod tests;
 
 pub use ca::GeneratedCa;
-pub use conn::{Conn, ErrorKind, H2Sessions, Hello, Negotiated, Pinning, Side, State};
+pub use conn::{Conn, ErrorKind, Sessions, Hello, Negotiated, Pinning, Side, State};
 pub use engine::{generate_ca, Engine};
 pub use http1::{Capture, Event, EventKind};
 

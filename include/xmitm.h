@@ -3,7 +3,8 @@
 //
 // The host hands over each new flow by id. The proxy runs on threads of its own: it
 // decides between forwarding and decrypting, connects upstream, keeps memory within a
-// byte budget, terminates TLS on both sides, frames HTTP/1.1 and writes capture files.
+// byte budget, terminates TLS on both sides, rewrites what its rules name and writes
+// capture files.
 // What it needs from the host are three operations on a flow, asked for through
 // callbacks: read once, write a buffer, close. The host performs them and reports each
 // completion with xmitm_flow_read_done or xmitm_flow_write_done.
@@ -172,6 +173,23 @@ typedef struct {
 int32_t xmitm_ca_generate(const char *common_name, uint8_t *key_out, size_t key_cap, size_t *key_len,
                           uint8_t *cert_out, size_t cert_cap, size_t *cert_len);
 
+// What xmitm_rewrite_rule_check finds.
+#define XMITM_RULE_FORM (-1) // not a JSON object, or a key holds a value of the wrong type
+#define XMITM_RULE_VALID 0
+#define XMITM_RULE_METHOD 1
+#define XMITM_RULE_HOST 2 // missing, or not a host name, `*.` and a name, or `*`
+#define XMITM_RULE_PATH 3
+#define XMITM_RULE_SERVER 4 // not http:// or https://, a host and perhaps a port
+#define XMITM_RULE_HEADER 5
+#define XMITM_RULE_FRAMING_HEADER 6 // one that frames the message, which the proxy sets
+#define XMITM_RULE_STATUS 7         // not 200 to 599
+#define XMITM_RULE_BODY 8           // no file name
+
+// Checks one element of rules.json's `rewriteRules` (see the README), UTF-8 JSON. The proxy
+// leaves a rule out when this finds something wrong with it. Whether a body's file exists
+// is not looked at.
+int32_t xmitm_rewrite_rule_check(const uint8_t *rule, size_t length);
+
 // Starts the proxy. `config` is a JSON object (see the README for its keys). Captures
 // go under `data_directory`/Capture. `data_directory`/rules.json is read at start and on
 // reload; `data_directory`/bypassed.json holds the bypass table, which the proxy adds to.
@@ -181,7 +199,8 @@ XmitmProxy *xmitm_proxy_start(const XmitmHost *host, const uint8_t *config, size
                               const char *data_directory, const uint8_t *ca_key, size_t ca_key_length,
                               const char *ca_common_name);
 // Reads rules.json and bypassed.json again. How long captures are kept applies at once,
-// the rest to new connections.
+// rewriting rules to the next request (an HTTP/1.1 connection relayed byte for byte so far
+// is closed once idle, for the client to open another), the rest to new connections.
 void xmitm_proxy_reload(XmitmProxy *proxy);
 // Turns decryption on (1) or off (0) for new connections, in place of the config's
 // `decrypt`. Off, connections are forwarded without being read.

@@ -14,10 +14,11 @@ use crate::conn::{Conn, ErrorKind, Hello, Negotiated, Pinning, Side, State};
 use crate::engine::Engine;
 use crate::http1::{Capture, Http1};
 use crate::proxy::budget::{Held, ReadPacer};
-use crate::proxy::capture::{key_exchange_name, Action, Assembler, CaptureSession, Flag};
-use crate::proxy::h2;
-use crate::proxy::flow::{Chunk, Flow, InFlightRead, Kind};
+use crate::proxy::capture::{key_exchange_name, named_host, Action, Assembler, CaptureSession, Flag};
+use crate::proxy::exchanges;
+use crate::proxy::flow::{Chunk, Flow, FlowIo, InFlightRead, Kind};
 use crate::proxy::host::{Close, Level};
+use crate::proxy::origins::Origin;
 use crate::proxy::policy::{BypassReason, Decision};
 use crate::proxy::slots::{self, Acquired, Evictable, Permit};
 use crate::proxy::upstream::{self, read_chunk};
@@ -189,6 +190,10 @@ async fn sniff(ctx: &Arc<Ctx>, flow: &Flow, target: &Target, engine: Arc<Engine>
         // Boxed, as is the decryption within: every flow's task holds this future, and
         // inline these would make it tens of KiB for a flow that is only forwarded.
         FirstBytes::Tls => Box::pin(tls(ctx, flow, target, stream, engine, data, held)).await,
+        FirstBytes::Http if rewrites_plain_http(ctx, target, &data) => {
+            let app = FlowIo::resumed(ctx.clone(), flow, data, held, ended);
+            Box::pin(rewrite_plain_http(ctx, flow, target, stream, engine, app)).await
+        }
         FirstBytes::Http => plain_http(ctx, flow, target, stream, Start::Data(data, held, ended)).await,
         FirstBytes::Other => {
             forward_unrecorded(ctx, flow, target, stream, Start::Data(data, held, ended), Flag::NotHttp).await
@@ -231,6 +236,45 @@ async fn plain_http(ctx: &Ctx, flow: &Flow, target: &Target, stream: TcpStream, 
         observer.finish();
     }
     close(ctx, flow, graceful);
+}
+
+/// Rules cover the host of a plain HTTP connection, by the name the app connected to or the
+/// one its first request gives. Not for a tunnel (CONNECT), whose contents are not HTTP.
+fn rewrites_plain_http(ctx: &Ctx, target: &Target, first: &[u8]) -> bool {
+    let rules = ctx.rewriting();
+    rules.len() > 0
+        && !first.starts_with(b"CONNECT ")
+        && (rules.covers(&target.host) || named_host(first).is_some_and(|host| rules.covers(&host)))
+}
+
+async fn rewrite_plain_http(ctx: &Arc<Ctx>, flow: &Flow, target: &Target, stream: TcpStream, engine: Arc<Engine>, app: FlowIo) {
+    let id = flow.id;
+    ctx.shared.stats().plain_http += 1;
+    ctx.log(Level::Debug, &format!("flow #{id} {}:{} plain HTTP, with rewriting rules", target.host, target.port));
+    flow.set_kind(Kind::Forward);
+    let (app, upstream) = exchanges::plain(ctx, flow, app, stream);
+    let connection = exchanges::Connection {
+        ctx: ctx.clone(),
+        flow,
+        http2: false,
+        home: home(target, false, target.host.clone()),
+        client_config: engine.client_config(),
+        mode: ctx.capture_mode(),
+        capture: ctx.capture_for_record().map(|session| (session, assembler_for(target, &target.host, "http"))),
+        evictable: None,
+        app,
+        upstream,
+    };
+    let totals = exchanges::relay(connection).await;
+    if !totals.message.is_empty() {
+        ctx.log(Level::Debug, &format!("flow #{id}: {}", totals.message));
+    }
+    close(ctx, flow, totals.graceful);
+}
+
+/// The server an app connected to, known as `name`.
+fn home(target: &Target, tls: bool, name: String) -> Origin {
+    Origin { tls, name: name.to_ascii_lowercase(), address: target.host.clone(), port: target.port }
 }
 
 fn assembler_for(target: &Target, name: &str, scheme: &'static str) -> Assembler {
@@ -445,6 +489,9 @@ async fn tls(
         if let Some(hello) = conn.hello().cloned() {
             let (decision, permit) = admit(ctx, &hello, &target.host).await;
             if let Some(permit) = permit {
+                if ctx.rewriting().covers(hello.server_name.as_deref().unwrap_or(&target.host)) {
+                    conn.hand_over();
+                }
                 if conn.intercept_as(ctx.capture_mode(), ctx.settings.http2, &target.host).is_ok() {
                     let name = hello.server_name.unwrap_or_else(|| target.host.clone());
                     Box::pin(decrypt(ctx, flow, conn, stream, target, name, permit)).await;
@@ -706,10 +753,15 @@ async fn decrypt(
     } else {
         locked(&ctx.refusals).accepted(&server_name, &target.app);
         note_established(ctx, id, &conn, assembler.as_mut());
-        let registration = ctx.slots.register(id);
+        let registration = ctx.slots.register(id, (!conn.hands_over()).then(|| server_name.clone()));
+        if !conn.hands_over() && ctx.rewriting().covers(&server_name) {
+            // The rules came while it was shaking hands, too late for either.
+            registration.evictable.retire();
+        }
         let evictable = Some(registration.evictable.clone());
-        if conn.is_h2() {
-            Box::pin(relay_h2(ctx, flow, conn, &server_name, reader, writer, capture.clone(), assembler, evictable)).await
+        if conn.hands_over() {
+            let home = home(target, true, server_name.clone());
+            Box::pin(relay_exchanges(ctx, flow, conn, home, reader, writer, capture.clone().zip(assembler), evictable)).await
         } else {
             Box::pin(relay_decrypted(ctx, flow, conn, reader, writer, capture.clone(), assembler, evictable)).await
         }
@@ -865,30 +917,42 @@ fn note_established(ctx: &Ctx, id: u64, conn: &Conn, assembler: Option<&mut Asse
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay_h2(
+async fn relay_exchanges(
     ctx: &Arc<Ctx>,
     flow: &Flow,
     conn: Box<Conn>,
-    host: &str,
+    home: Origin,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
-    capture: Option<Arc<CaptureSession>>,
-    assembler: Option<Assembler>,
+    capture: Option<(Arc<CaptureSession>, Assembler)>,
     evictable: Option<Arc<Evictable>>,
 ) -> Outcome {
     let pinning = conn.pinning;
     let client_certificate_requested = conn.client_certificate_requested;
-    let sessions = match conn.into_h2() {
+    let sessions = match conn.into_sessions() {
         Ok(sessions) => sessions,
         Err(conn) => return Outcome::of(&conn, false),
     };
     let (app, upstream) = (sessions.app_negotiated, sessions.upstream_negotiated);
+    let (http2, client_config) = (sessions.h2, sessions.client_config.clone());
     let stream = match reader.reunite(writer) {
         Ok(stream) => stream,
         Err(_) => unreachable!("the halves of one stream"),
     };
-    let capture = capture.zip(assembler);
-    let totals = h2::relay(ctx.clone(), flow, sessions, stream, host, ctx.capture_mode(), capture, evictable).await;
+    let (app_side, upstream_side) = exchanges::decrypted(ctx, flow, stream, sessions);
+    let connection = exchanges::Connection {
+        ctx: ctx.clone(),
+        flow,
+        http2,
+        home,
+        client_config,
+        mode: ctx.capture_mode(),
+        capture,
+        evictable,
+        app: app_side,
+        upstream: upstream_side,
+    };
+    let totals = exchanges::relay(connection).await;
     Outcome {
         error: ErrorKind::None,
         message: totals.message,
@@ -903,8 +967,8 @@ async fn relay_h2(
         app,
         upstream,
         unparsed: false,
-        upgraded: false,
-        h2: true,
+        upgraded: totals.upgraded,
+        h2: http2,
     }
 }
 
@@ -1038,6 +1102,11 @@ impl Consumer<'_> {
             };
             if let Some(evictable) = self.evictable.as_ref() {
                 evictable.set_idle(self.conn.is_idle());
+                if evictable.is_retired() && self.conn.is_idle() {
+                    self.ctx.log(Level::Debug, &format!("decrypt #{} closed while idle, for new rules", self.id));
+                    self.conn.shutdown();
+                    self.flush();
+                }
             }
             self.drain_capture();
             if !closed_app && self.conn.should_close(Side::App) {
@@ -1101,6 +1170,10 @@ impl Consumer<'_> {
     /// and can be asked again.
     fn asked_to_close(&mut self) {
         let Some(evictable) = self.evictable.clone() else { return };
+        if evictable.is_retired() {
+            // Closed by whoever sees it idle next, `run` itself for one that is already.
+            return;
+        }
         if self.conn.is_idle() {
             self.ctx.shared.stats().evictions += 1;
             self.ctx.log(Level::Debug, &format!("decrypt #{} closed while idle, for a new connection", self.id));

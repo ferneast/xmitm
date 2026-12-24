@@ -10,6 +10,7 @@ use std::sync::{Mutex, Once, Weak};
 use crate::engine;
 use crate::proxy::flow::{Chunk, HostBuffer, ReadResult};
 use crate::proxy::host::{Close, Datagram, Host, Level, WriteBuffer};
+use crate::proxy::rewrite::{self, Fault};
 use crate::proxy::{Authority, Destination, Options, Proxy, Shared, UdpDestination};
 
 fn guard<T>(fallback: T, body: impl FnOnce() -> T) -> T {
@@ -75,6 +76,18 @@ pub unsafe extern "C" fn xmitm_ca_generate(
         std::ptr::copy_nonoverlapping(ca.key_pkcs8.as_ptr(), key_out, ca.key_pkcs8.len());
         std::ptr::copy_nonoverlapping(ca.cert_der.as_ptr(), cert_out, ca.cert_der.len());
         0
+    })
+}
+
+// MARK: - Rules
+
+/// # Safety
+/// `rule` is NULL or points to `length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_rewrite_rule_check(rule: *const u8, length: usize) -> i32 {
+    guard(Fault::Form as i32, || match rewrite::check(slice(rule, length)) {
+        Ok(()) => 0,
+        Err(fault) => fault as i32,
     })
 }
 

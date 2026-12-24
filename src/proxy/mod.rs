@@ -10,12 +10,14 @@ pub mod budget;
 pub mod capture;
 pub mod config;
 mod dns;
+mod exchanges;
 pub mod flow;
-mod h2;
 pub mod host;
 pub mod memory;
+mod origins;
 pub mod policy;
 mod relay;
+pub mod rewrite;
 mod route;
 mod slots;
 mod tls;
@@ -45,6 +47,7 @@ use flow::{Kind, ReadResult, Slot};
 use host::{Close, Datagram, Host, Level, WriteBuffer};
 use memory::{Available, Sample, Thresholds};
 use policy::{BypassReason, BypassTable, Decision, HostList, Refusals};
+use rewrite::RewriteRules;
 use slots::{Acquired, Slots};
 
 /// How long a connection waits for a decrypt slot before it is passed through. A
@@ -518,6 +521,7 @@ fn run(
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         let ctx = Arc::new(Ctx::new(parts));
+        ctx.note_malformed_rules();
         ctx.ensure_decryption();
         runtime.block_on(dispatch(ctx, commands));
     }));
@@ -598,6 +602,7 @@ struct RuleState {
     excluded: HostList,
     forward_only: bool,
     capture_window: Option<Duration>,
+    rewriting: Arc<RewriteRules>,
 }
 
 impl RuleState {
@@ -607,6 +612,10 @@ impl RuleState {
             excluded: HostList::new(&rules.bypass_hosts),
             forward_only: rules.forward_only,
             capture_window: rules.capture_window,
+            rewriting: Arc::new(RewriteRules::parse(
+                rules.rewrite_rules.as_ref(),
+                &directory.join(rewrite::CONTENT_DIRECTORY),
+            )),
         }
     }
 }
@@ -737,7 +746,11 @@ impl Ctx {
     fn reload(&self) {
         let rules = RuleState::read(&self.data_directory);
         let (excluded, forward_only) = (rules.excluded.len(), rules.forward_only);
+        let rewriting = rules.rewriting.clone();
         *locked(&self.rules) = rules;
+        self.note_malformed_rules();
+        // A connection relayed byte for byte cannot be rewritten: the next one can.
+        self.slots.retire(|host| rewriting.covers(host));
         if let Some(capture) = self.shared.capture() {
             capture.set_window(self.capture_window());
         }
@@ -749,9 +762,24 @@ impl Ctx {
         self.shared.bypass_table.store(bypassed, Ordering::Release);
         self.log(
             Level::Info,
-            &format!("rules reloaded: {excluded} bypass patterns, {bypassed} hosts in the bypass table, forwardOnly={forward_only}"),
+            &format!(
+                "rules reloaded: {excluded} bypass patterns, {bypassed} hosts in the bypass table, {} rewriting rules, forwardOnly={forward_only}",
+                rewriting.len()
+            ),
         );
         self.ensure_decryption();
+    }
+
+    /// The rewriting rules as they are now.
+    pub fn rewriting(&self) -> Arc<RewriteRules> {
+        locked(&self.rules).rewriting.clone()
+    }
+
+    fn note_malformed_rules(&self) {
+        let malformed = self.rewriting().malformed;
+        if malformed > 0 {
+            self.log(Level::Error, &format!("{malformed} rewriting rules could not be read and are not applied"));
+        }
     }
 
     /// Everything but the decrypt slot, which `decrypt_slot` takes for an `Intercept`.
@@ -771,7 +799,7 @@ impl Ctx {
         if let Some(reason) = locked(&self.bypass).reason(name) {
             return Decision::Bypassed(reason);
         }
-        if !self.capture_continues() {
+        if !self.capture_continues() && !self.rewriting().covers(name) {
             return Decision::SessionOver;
         }
         Decision::Intercept

@@ -11,22 +11,23 @@
 //! certificate: the app's handshake fails instead.
 //!
 //! HTTP/1.1 is relayed here, byte for byte. When the caller relays HTTP/2 itself and the
-//! upstream chooses h2, the connection stops at the end of the handshakes and hands its
-//! two TLS sessions over ([`Conn::into_h2`]).
+//! upstream chooses h2, or relays the connection itself whatever the protocol
+//! ([`Conn::hand_over`]), it stops at the end of the handshakes and hands its two TLS
+//! sessions over ([`Conn::into_sessions`]).
 
 use std::io::{Read, Write};
 use std::sync::Arc;
 
 use rustls::server::{Accepted, Acceptor};
 use rustls::sign::SingleCertAndKey;
-use rustls::{AlertDescription, ClientConnection, NamedGroup, ServerConnection};
+use rustls::{AlertDescription, ClientConfig, ClientConnection, NamedGroup, ServerConnection};
 use rustls::pki_types::ServerName;
 
 use crate::engine::{Engine, Shared, ALPN_H2, ALPN_HTTP11, CERTIFICATE_REQUESTED, RELAYED_HTTP11, RELAYED_WITH_H2};
 use crate::http1::{Capture, Event, Http1};
 
 /// Each side's TLS buffer for outgoing data.
-const TLS_BUFFER_LIMIT: usize = 32 * 1024;
+pub(crate) const TLS_BUFFER_LIMIT: usize = 32 * 1024;
 /// A ClientHello larger than this is passed through rather than buffered.
 const MAX_HELLO: usize = 32 * 1024;
 /// App bytes accepted while the upstream handshake runs (early data at most).
@@ -150,8 +151,10 @@ fn relayed(h2: bool) -> &'static [&'static [u8]] {
     }
 }
 
-/// An HTTP/2 connection whose handshakes are done, for the caller to relay.
-pub struct H2Sessions {
+/// A connection whose handshakes are done, for the caller to relay.
+pub struct Sessions {
+    /// The upstream chose HTTP/2; HTTP/1.1 otherwise.
+    pub h2: bool,
     pub app: ServerConnection,
     pub upstream: ClientConnection,
     /// Bytes each side sent after its handshake, not yet given to its session: feed them
@@ -163,6 +166,8 @@ pub struct H2Sessions {
     pub to_upstream: Vec<u8>,
     pub app_negotiated: Negotiated,
     pub upstream_negotiated: Negotiated,
+    /// What the upstream session was made with, for more connections on the app's behalf.
+    pub client_config: Arc<ClientConfig>,
 }
 
 #[derive(Debug)]
@@ -213,9 +218,11 @@ pub struct Conn {
     /// What the app's certificate is signed for when its ClientHello names no server: the
     /// address, or the host name, it connected to.
     unnamed_target: Option<String>,
-    /// The upstream chose h2: plaintext stays in the sessions for the caller.
+    /// The upstream chose h2.
     h2: bool,
-    /// h2 only: bytes a side sent after its handshake, kept for the caller.
+    /// The caller relays HTTP/1.1 too.
+    hand_over: bool,
+    /// Bytes a side sent after its handshake, kept for a caller that relays the connection.
     app_received: Vec<u8>,
     upstream_received: Vec<u8>,
     app: Option<ServerConnection>,
@@ -262,6 +269,7 @@ impl Conn {
             relay_h2: false,
             unnamed_target: None,
             h2: false,
+            hand_over: false,
             app_received: Vec::new(),
             upstream_received: Vec::new(),
             app: None,
@@ -333,7 +341,7 @@ impl Conn {
             (State::Hello, Side::App) => self.feed_hello(data),
             (State::Decide, Side::App) => self.hold_raw(data),
             (State::Handshake, Side::App) if self.app.is_none() => self.hold_backlog(data),
-            (State::Handshake | State::Established, _) if self.h2 && self.handshake_done(from) => {
+            (State::Handshake | State::Established, _) if self.hands_over() && self.handshake_done(from) => {
                 self.keep_received(from, data);
                 Ok(())
             }
@@ -424,7 +432,7 @@ impl Conn {
     }
 
     /// The same, offering h2 upstream too when `h2` is set. If the upstream takes it,
-    /// the caller relays the connection after the handshakes: see [`Conn::into_h2`].
+    /// the caller relays the connection after the handshakes: see [`Conn::into_sessions`].
     pub fn intercept_with(&mut self, capture: Capture, h2: bool) -> Result<(), ErrorKind> {
         let interceptable = self.hello.as_ref().is_some_and(|h| h.interceptable_with(h2));
         if self.state != State::Decide || !interceptable {
@@ -461,19 +469,31 @@ impl Conn {
         }
     }
 
-    /// The upstream chose h2. Once the connection is established, take the sessions with
-    /// [`Conn::into_h2`]; no plaintext is relayed here.
+    /// The caller relays the connection itself, HTTP/1.1 as well as h2. To be called before
+    /// it is intercepted.
+    pub fn hand_over(&mut self) {
+        self.hand_over = true;
+    }
+
+    /// The upstream chose h2.
     pub fn is_h2(&self) -> bool {
         self.h2
     }
 
-    /// Hands an established h2 connection over; gives the connection back otherwise.
-    pub fn into_h2(mut self: Box<Self>) -> Result<Box<H2Sessions>, Box<Conn>> {
-        if !self.h2 || self.state != State::Established || self.app.is_none() || self.upstream.is_none() {
+    /// Plaintext stays in the sessions. Once the connection is established, take them with
+    /// [`Conn::into_sessions`].
+    pub fn hands_over(&self) -> bool {
+        self.h2 || self.hand_over
+    }
+
+    /// Hands an established connection over; gives it back when it is relayed here.
+    pub fn into_sessions(mut self: Box<Self>) -> Result<Box<Sessions>, Box<Conn>> {
+        if !self.hands_over() || self.state != State::Established || self.app.is_none() || self.upstream.is_none() {
             return Err(self);
         }
         let (Some(app), Some(upstream)) = (self.app.take(), self.upstream.take()) else { unreachable!() };
-        Ok(Box::new(H2Sessions {
+        Ok(Box::new(Sessions {
+            h2: self.h2,
             app,
             upstream,
             app_received: std::mem::take(&mut self.app_received),
@@ -482,6 +502,7 @@ impl Conn {
             to_upstream: std::mem::take(&mut self.to_upstream),
             app_negotiated: self.app_negotiated,
             upstream_negotiated: self.upstream_negotiated,
+            client_config: self.client_config(),
         }))
     }
 
@@ -499,16 +520,19 @@ impl Conn {
         }
     }
 
+    fn client_config(&self) -> Arc<ClientConfig> {
+        if self.hello.as_ref().is_some_and(|h| h.offers_post_quantum) {
+            self.shared.client_post_quantum.clone()
+        } else {
+            self.shared.client_classical.clone()
+        }
+    }
+
     fn start_upstream(&mut self, capture: Capture) -> Result<(), Failure> {
         let hello = self.hello.clone().unwrap_or_default();
         let name = hello.server_name.clone().or_else(|| self.unnamed_target.clone()).unwrap_or_default();
         let name = ServerName::try_from(name).map_err(|e| Failure::new(ErrorKind::Usage, format!("server name: {e}")))?;
-        let config = if hello.offers_post_quantum {
-            self.shared.client_post_quantum.clone()
-        } else {
-            self.shared.client_classical.clone()
-        };
-        let mut upstream = ClientConnection::new_with_alpn(config, name, hello.upstream_alpn(self.relay_h2))
+        let mut upstream = ClientConnection::new_with_alpn(self.client_config(), name, hello.upstream_alpn(self.relay_h2))
             .map_err(|e| Failure::new(ErrorKind::UpstreamTls, format!("upstream: {e}")))?;
         upstream.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
         self.upstream = Some(upstream);
@@ -548,9 +572,9 @@ impl Conn {
             .ok_or_else(|| Failure::new(ErrorKind::Internal, "no connection"))?
             .map_err(|e| Failure::new(side_error(from), format!("read_tls: {e}")))?;
             self.process(from)?;
-            // What follows the handshake belongs to the caller's HTTP/2 relay, and a
-            // session holds only so much plaintext unread.
-            if self.h2 && self.handshake_done(from) {
+            // What follows the handshake belongs to the caller's relay, and a session holds
+            // only so much plaintext unread.
+            if self.hands_over() && self.handshake_done(from) {
                 self.keep_received(from, data);
                 break;
             }
@@ -662,7 +686,7 @@ impl Conn {
     }
 
     fn drain_plaintext(&mut self, from: Side) -> Result<(), Failure> {
-        if self.h2 {
+        if self.hands_over() {
             return Ok(());
         }
         let mut buf = [0u8; READ_CHUNK];
@@ -760,7 +784,7 @@ impl Conn {
     pub(crate) fn is_idle(&self) -> bool {
         self.state == State::Established
             && self.http.responses > 0
-            && !self.h2
+            && !self.hands_over()
             && !self.shutting_down
             && !self.app_eof
             && !self.upstream_eof

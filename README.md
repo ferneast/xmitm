@@ -128,8 +128,9 @@ datagrams, each with its far end. Everything else happens in the library:
   shares one P-256 key and names a single host; leaves are short-lived, carry random
   serial numbers and are cached (LRU).
 - **Frames HTTP/1.1 for capture.** Request and response heads and bodies (transfer
-  coding removed, content coding kept) are captured. The bytes relayed between client
-  and server are never altered. Framing stops after a protocol switch.
+  coding removed, content coding kept) are captured. Unless a rewriting rule covers the
+  host, the bytes relayed between client and server are never altered. Framing stops
+  after a protocol switch.
 - **Relays HTTP/2 through [hyper](https://github.com/hyperium/hyper).**
   Once both handshakes are done, an h2 connection leaves the TLS engine: hyper serves
   the client on one session and drives the server on the other, stream by stream, with
@@ -138,6 +139,10 @@ datagrams, each with its far end. Everything else happens in the library:
   re-split on the way, so an h2 capture shows the messages as hyper parsed them. A
   request for another host than the one the client's certificate was minted for is
   answered 421 Misdirected Request instead of being sent to the wrong server.
+- **Rewrites by rule.** A connection to a host that a rule of `rules.json` covers,
+  HTTP/1.1 and plain HTTP included, is relayed exchange by exchange through hyper, so
+  each request can be changed, sent to another server or answered without one, and each
+  response changed. See [Rewriting rules](#rewriting-rules).
 - **Contains panics.** Every exported function catches unwinding, and a panic in one
   connection closes that flow only.
 
@@ -174,6 +179,63 @@ keys and values of the wrong type are ignored.
 `{"decrypt": false}` forwards every connection. `{"captureSeconds": 600}` takes the place
 of the configuration's; a shorter one deletes what it leaves out at once. A `decryptHosts`
 key there is ignored.
+
+### Rewriting rules
+
+`rewriteRules` in `rules.json` is a list of rules. Every key but `host` is optional:
+
+```json
+{
+  "rewriteRules": [{
+    "name": "Staging",
+    "enabled": true,
+    "method": "GET",
+    "host": "api.example.com",
+    "path": "/v1/*",
+    "request": {
+      "method": "POST",
+      "server": "https://staging.example.com:8443",
+      "path": "/v2/*",
+      "removeHeaders": ["Cookie"],
+      "setHeaders": [{ "name": "X-Env", "value": "staging" }],
+      "body": { "file": "request.json", "contentType": "application/json" }
+    },
+    "answerLocally": false,
+    "response": {
+      "status": 200,
+      "removeHeaders": ["Set-Cookie"],
+      "setHeaders": [{ "name": "X-Rule", "value": "on" }],
+      "body": { "file": "response.json", "contentType": "application/json" }
+    }
+  }]
+}
+```
+
+- **What a rule applies to.** `host` is a name, `*.` and a name, or `*`. In `path`, `*`
+  stands for any run of characters; the query counts only when the pattern has a `?`.
+  Rules are matched against the request as the client sent it. All that match apply, in
+  the order of the file, and where two set the same thing the later one wins.
+- **The request.** Each `*` of the new `path` takes what the same one of the pattern
+  matched, and the query stays unless the new path has one. `server` sends the request
+  elsewhere, over HTTP/1.1 or HTTP/2 as that server and the client allow, with a `Host`
+  to match.
+- **Bodies** are replaced whole, with a file in `Rewrite/` in the data directory, read in
+  pieces as it is sent. A replaced response loses its content coding, validators and
+  lifetime, and gets `Cache-Control: no-store`; a request whose response is to be
+  replaced loses its conditions and range.
+- **`answerLocally`** answers the request without sending it anywhere: 200 with no body,
+  as changed by `response`.
+- **Failures.** A server that cannot be reached, or a file that cannot be read, is
+  answered 502 with the reason. An enabled rule that cannot be read whole is left out and
+  logged; `xmitm_rewrite_rule_check` tells which part of it is wrong. Headers that frame
+  a message (`Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`,
+  `Trailer`) cannot be named.
+- **What rules do not reach.** The client's connection to its own server is established
+  first, whatever the rules say, since its certificate and protocol come from there.
+  Connections passed through are not rewritten.
+- **In the capture**, the request is the one sent on and the response the one the client
+  got. The record has the flag `rewritten`, the rules' names in `rewrittenBy`, and the
+  URL the client asked for in `originalURL` when that changed.
 
 ## Building
 
