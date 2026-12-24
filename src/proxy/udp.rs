@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime};
 
 use tokio::net::UdpSocket;
 
+use crate::proxy::attribution;
 use crate::proxy::budget::Held;
 use crate::proxy::capture::{Action, Assembler, Flag};
 use crate::proxy::dns;
@@ -195,6 +196,11 @@ async fn forward(ctx: &Ctx, destination: &UdpDestination, first: Vec<(Datagram, 
             return close(ctx, id, Close::Error);
         }
     };
+    // A socket has one name for all its far ends, and nearly every flow has only the first.
+    let host = far_end(&first[0].0.host, destination.host.as_deref());
+    if let Err(e) = attribution::mark(&socket, host) {
+        ctx.log(Level::Debug, &format!("flow #{id} socket to {host} not marked as the user's: {e}"));
+    }
     if let Some(slot) = ctx.shared.flows().get_mut(&id) {
         if slot.host.is_empty() {
             slot.host = first[0].0.host.clone();

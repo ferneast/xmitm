@@ -333,7 +333,7 @@ impl Origins {
     async fn connect(&self, origin: &Origin) -> Result<Sender, BoxError> {
         let message = format!("flow #{} connecting to {}://{}", self.flow, origin.scheme(), origin.authority());
         self.ctx.log(Level::Debug, &message);
-        let stream = upstream::connect(&origin.address, origin.port, self.ctx.settings.send_buffer).await?;
+        let stream = upstream::connect(&self.ctx, &origin.address, origin.port).await?;
         let stream = Upstream::new(stream, self.ctx.clone(), self.flow);
         if !origin.tls {
             return Ok(self.http11(Box::new(Compat(stream))).await?);

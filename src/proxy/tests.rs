@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -23,6 +25,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, NamedGroup, ServerConfig, ServerConnection, StreamOwned};
 use serde_json::Value;
 
+use super::attribution::reading;
 use super::flow::{Chunk, HostBuffer, ReadResult};
 use super::exchanges::Spawn;
 use super::tls::TlsStream;
@@ -2210,6 +2213,49 @@ fn one_flow_reaches_several_far_ends_by_address_and_by_name() {
     let mut expected = vec![format!("udp://127.0.0.1:{a}"), format!("udp://[::1]:{b}"), format!("udp://localhost:{a}")];
     expected.sort();
     assert_eq!(urls, expected);
+}
+
+/// The sockets open in this process whose far end, or near end for UDP, has `port`: whether
+/// each is marked as the user's, and the name it carries.
+fn attributions(port: u16, near: bool) -> Vec<(bool, Option<String>)> {
+    (0..2048)
+        .filter(|fd| {
+            // Borrowed: whoever opened it closes it.
+            let socket = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(*fd) });
+            let address = if near { socket.local_addr() } else { socket.peer_addr() };
+            address.is_ok_and(|address| address.port() == port)
+        })
+        .map(|fd| (reading::is_users(fd), reading::domain(fd)))
+        .collect()
+}
+
+#[test]
+fn connections_are_marked_as_the_users() {
+    let harness = Harness::start("attributed", Setup::default());
+    for (host, domain) in [(Some("localhost"), Some("localhost".to_string())), (None, None)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _app = harness.open(host, port);
+        let _server = listener.accept().unwrap();
+        assert_eq!(attributions(port, false), vec![(true, domain)]);
+    }
+}
+
+#[test]
+fn udp_sockets_are_marked_as_the_users() {
+    let harness = Harness::start("attributed-udp", Setup::default());
+    let server = UdpSocket::bind("[::]:0").unwrap();
+    server.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let port = server.local_addr().unwrap().port();
+    // A socket connected to a name sends to the unspecified address.
+    for (host, to, domain) in
+        [(Some("localhost"), "0.0.0.0", Some("localhost".to_string())), (None, "127.0.0.1", None)]
+    {
+        let app = harness.open_udp(host);
+        app.send(vec![datagram(b"hello", to, port)]);
+        let (_, from) = server.recv_from(&mut [0; 16]).unwrap();
+        assert_eq!(attributions(from.port(), true), vec![(true, domain)]);
+    }
 }
 
 #[test]

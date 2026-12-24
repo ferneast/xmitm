@@ -61,6 +61,10 @@ datagrams, each with its far end. Everything else happens in the library:
   through the tunnel that holds the default route, to its resolver; for a VPN that brings
   none, one that leaves lookups unanswered for two seconds, they go to the system's, but
   never again once the VPN's resolver has answered. A connection keeps the way it started.
+- **Marks its connections as the user's.** Every upstream socket, TCP or UDP, is marked as
+  following the user's choice (`ne_socket_set_attribution`) and given the name it was
+  opened for, so that the App Privacy Report does not count the clients' destinations as
+  the host application's own choice. It still lists them under the host application.
 - **A byte budget.** The proxy reads a flow only within a process-wide budget of bytes
   in memory, counted where the bytes really are: read and not yet written, or TLS
   output the host has not released yet. Capture copies wait in a queue of their own,

@@ -6,6 +6,7 @@
 //! budget, TLS, HTTP framing and capture. Completions come back from any thread through
 //! [`Proxy::read_done`] and [`Proxy::write_done`], which only hand them to the runtime.
 
+mod attribution;
 pub mod budget;
 pub mod capture;
 pub mod config;

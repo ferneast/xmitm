@@ -14,6 +14,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
@@ -23,7 +24,10 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 
+use crate::proxy::attribution;
+use crate::proxy::host::Level;
 use crate::proxy::route;
+use crate::proxy::{Ctx, Shared};
 
 pub const DEFAULT_SEND_BUFFER: usize = 1 << 20;
 /// The smallest send buffer tried when the system refuses a larger one.
@@ -37,11 +41,13 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// §3 suggests 50 ms; a little more lets a slow AAAA answer still count).
 const FAMILY_GRACE: Duration = Duration::from_millis(100);
 
-/// Resolves `host` (a name, or an IPv4 or IPv6 address) and connects to `port`.
-pub async fn connect(host: &str, port: u16, send_buffer: usize) -> io::Result<TcpStream> {
+/// Resolves `host` (a name, or an IPv4 or IPv6 address) and connects to `port`, for a
+/// client.
+pub(crate) async fn connect(ctx: &Ctx, host: &str, port: u16) -> io::Result<TcpStream> {
     let attempt = async {
         let addresses = resolve(host, port).await?;
-        race(interleaved(addresses), send_buffer).await
+        let target = Target { host: host.into(), send_buffer: ctx.settings.send_buffer, shared: ctx.shared.clone() };
+        race(interleaved(addresses), target).await
     };
     timeout(CONNECT_TIMEOUT, attempt)
         .await
@@ -69,19 +75,27 @@ fn try_read_chunk(socket: &OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
 
 // MARK: - Connecting
 
+/// What the attempts at one connection have in common.
+struct Target {
+    host: String,
+    send_buffer: usize,
+    shared: Arc<Shared>,
+}
+
 /// Starts the next attempt when the previous one fails or `ATTEMPT_DELAY` after it
 /// started, whichever comes first (RFC 8305 §5). The first to connect wins; dropping the
 /// set aborts the others.
-async fn race(addresses: Vec<SocketAddr>, send_buffer: usize) -> io::Result<TcpStream> {
+async fn race(addresses: Vec<SocketAddr>, target: Target) -> io::Result<TcpStream> {
     let candidates: Vec<SocketAddr> = addresses.into_iter().take(MAXIMUM_ATTEMPTS).collect();
     if candidates.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no address"));
     }
+    let target = Arc::new(target);
     let mut attempts = JoinSet::new();
     let mut next = 0;
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no address");
     let mut delay = pin!(sleep(ATTEMPT_DELAY));
-    start_attempt(&candidates, &mut next, &mut attempts, send_buffer, delay.as_mut());
+    start_attempt(&candidates, &mut next, &mut attempts, &target, delay.as_mut());
     loop {
         tokio::select! {
             joined = attempts.join_next(), if !attempts.is_empty() => {
@@ -91,10 +105,10 @@ async fn race(addresses: Vec<SocketAddr>, send_buffer: usize) -> io::Result<TcpS
                     Some(Err(e)) => last_error = io::Error::other(format!("connect attempt: {e}")),
                     None => {}
                 }
-                start_attempt(&candidates, &mut next, &mut attempts, send_buffer, delay.as_mut());
+                start_attempt(&candidates, &mut next, &mut attempts, &target, delay.as_mut());
             }
             _ = delay.as_mut(), if next < candidates.len() => {
-                start_attempt(&candidates, &mut next, &mut attempts, send_buffer, delay.as_mut());
+                start_attempt(&candidates, &mut next, &mut attempts, &target, delay.as_mut());
             }
             else => return Err(last_error),
         }
@@ -105,21 +119,24 @@ fn start_attempt(
     candidates: &[SocketAddr],
     next: &mut usize,
     attempts: &mut JoinSet<io::Result<TcpStream>>,
-    send_buffer: usize,
+    target: &Arc<Target>,
     delay: std::pin::Pin<&mut tokio::time::Sleep>,
 ) {
     let Some(address) = candidates.get(*next).copied() else { return };
     *next += 1;
-    attempts.spawn(attempt(address, send_buffer));
+    attempts.spawn(attempt(address, target.clone()));
     delay.reset(Instant::now() + ATTEMPT_DELAY);
 }
 
-async fn attempt(address: SocketAddr, send_buffer: usize) -> io::Result<TcpStream> {
+async fn attempt(address: SocketAddr, target: Arc<Target>) -> io::Result<TcpStream> {
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
-    set_send_buffer(&socket, send_buffer);
+    set_send_buffer(&socket, target.send_buffer);
+    if let Err(e) = attribution::mark(&socket, &target.host) {
+        target.shared.log(Level::Debug, &format!("socket to {} not marked as the user's: {e}", target.host));
+    }
     if let Some(tunnel) = route::tunnel_to(address.ip()) {
         route::bind(&socket, address.is_ipv6(), tunnel.index)?;
     }

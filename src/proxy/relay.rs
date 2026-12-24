@@ -60,7 +60,7 @@ pub(crate) async fn serve(ctx: Arc<Ctx>, destination: Destination) {
         sniff(&ctx, &flow, &target, engine).await;
         return;
     }
-    let stream = match upstream::connect(&target.host, target.port, ctx.settings.send_buffer).await {
+    let stream = match upstream::connect(&ctx, &target.host, target.port).await {
         Ok(stream) => stream,
         Err(e) => return upstream_failed(&ctx, &flow, target.port, &e),
     };
@@ -116,7 +116,7 @@ async fn sniff(ctx: &Arc<Ctx>, flow: &Flow, target: &Target, engine: Arc<Engine>
     let mut pacer = ReadPacer::new();
     ctx.wait_for_headroom().await;
     let mut first = flow.start_read(&pacer);
-    let connect = upstream::connect(&target.host, target.port, ctx.settings.send_buffer);
+    let connect = upstream::connect(ctx, &target.host, target.port);
     tokio::pin!(connect);
     let mut read = None;
     let stream = loop {
