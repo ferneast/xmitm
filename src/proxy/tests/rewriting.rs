@@ -615,6 +615,24 @@ fn a_connection_that_switches_protocols_is_copied_from_then_on() {
 }
 
 #[test]
+fn a_switch_is_flagged_without_rules_too() {
+    for over in [Over::Http11, Over::Plain] {
+        let scene = Scene::new("switch-plain", over, serde_json::json!([]));
+        let App::Http11(mut app) = scene.app() else { panic!() };
+        scene.runtime.block_on(async {
+            let request = Request::builder().uri("/switch").header("host", HOST).header("connection", "Upgrade").header("upgrade", "echo");
+            let mut response = app.send_request(request.body(Fixed::new(Vec::new(), None)).unwrap()).await.unwrap();
+            assert_eq!(response.status().as_u16(), 101, "{over:?}");
+            drop(hyper::upgrade::on(&mut response).await.unwrap());
+        });
+        drop(app);
+        scene.harness.wait_for_close_of(1);
+        let records = scene.records();
+        assert_eq!((&records[0]["flags"], &records[0]["status"]), (&serde_json::json!(["upgraded"]), &101.into()), "{over:?}");
+    }
+}
+
+#[test]
 fn new_rules_reach_connections_already_open() {
     for over in [Over::Http11, Over::Http2] {
         let scene = Scene::new("reload", over, serde_json::json!([]));

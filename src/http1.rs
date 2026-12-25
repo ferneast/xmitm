@@ -21,7 +21,8 @@ pub enum EventKind {
     ResponseHead = 4,
     ResponseBody = 5,
     ResponseEnd = 6,
-    /// The connection switched protocols; nothing after this is framed.
+    /// The connection switched protocols with this response, which ends here without a
+    /// `ResponseEnd`; nothing after this is framed.
     Upgraded = 7,
     /// An HTTP/2 stream ended before its response did: the app reset it, or the server
     /// failed it.
@@ -321,7 +322,6 @@ impl Http1 {
         let tunnel = code == 101
             || (request.as_ref().is_some_and(|r| r.is_connect) && (200..300).contains(&code));
         if tunnel {
-            self.emit(EventKind::ResponseEnd, sequence, code as i32, &[]);
             self.emit(EventKind::Upgraded, sequence, code as i32, &[]);
             self.upgraded = true;
             self.give_up();
