@@ -1679,14 +1679,17 @@ fn runtime() -> tokio::runtime::Runtime {
 fn h2_origin(runtime: &tokio::runtime::Runtime, ca: &Ca, cn: &str) -> u16 {
     let p = Arc::new(provider());
     let minter = Arc::new(LeafMinter::new(&ca.key, cn, 4, &p).unwrap());
-    let mut config = ServerConfig::builder_with_provider(p)
+    let config = ServerConfig::builder_with_provider(p)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_cert_resolver(minter);
+    serve_h2(runtime, config, TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
+fn serve_h2(runtime: &tokio::runtime::Runtime, mut config: ServerConfig, listener: TcpListener) -> u16 {
     config.alpn_protocols = vec![b"h2".to_vec()];
     let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
     runtime.spawn(async move {
@@ -1836,6 +1839,42 @@ fn answers_421_for_a_request_to_another_host_and_relays_the_rest() {
     let mut statuses: Vec<_> = records(&harness.capture_directory()).iter().map(|r| r["status"].clone()).collect();
     statuses.sort_by_key(|s| s.as_i64());
     assert_eq!(statuses, [serde_json::json!(200), serde_json::json!(421)]);
+}
+
+#[test]
+fn an_http2_request_to_an_ipv6_address_is_relayed_however_it_is_written() {
+    let runtime = runtime();
+    let ca = new_ca();
+    let upstream = origin_ca();
+    let p = Arc::new(provider());
+    let key = LeafMinter::new(&upstream.key, ORIGIN_CN, 4, &p).unwrap().certified_key("::1").unwrap();
+    let config = ServerConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+    let port = serve_h2(&runtime, config, TcpListener::bind("[::1]:0").unwrap());
+    let harness = Harness::start(
+        "h2-ipv6",
+        Setup { authority: Some(authority(&ca)), upstream_ca: Some(upstream), ..Setup::default() },
+    );
+    let mut config = (*address_client_config(&ca)).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let session = ClientConnection::new(Arc::new(config), ServerName::try_from("::1").unwrap()).unwrap();
+    let app = harness.open(Some("::1"), port);
+    runtime.block_on(async move {
+        app.set_nonblocking(true).unwrap();
+        let app = tokio::net::UnixStream::from_std(app).unwrap();
+        let io = TlsStream::new(app, session, Vec::new(), Vec::new());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(Spawn).handshake::<_, Fixed>(io).await.unwrap();
+        tokio::spawn(connection);
+        for (host, status) in [("[::1]", 200), ("[0:0:0:0:0:0:0:1]", 200), ("[::2]", 421)] {
+            let request = Request::builder().uri(format!("https://{host}:{port}/x")).body(Fixed::new(Vec::new(), None));
+            let response = sender.send_request(request.unwrap()).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{host}");
+        }
+    });
 }
 
 #[test]

@@ -6,6 +6,7 @@
 use std::error::Error;
 use std::future::Future;
 use std::io::{self, IoSlice};
+use std::net::Ipv6Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -94,6 +95,14 @@ impl Origin {
         } else {
             "http"
         }
+    }
+
+    /// Whether `host`, as a URI has it, is this server: an IPv6 address is in brackets
+    /// there, and has more than one spelling.
+    pub fn is_named(&self, host: &str) -> bool {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case(&self.name)
+            || host.parse::<Ipv6Addr>().is_ok_and(|host| self.name.parse() == Ok(host))
     }
 
     /// The name, with the port when it is not the scheme's default, as in a `Host` header.

@@ -374,7 +374,7 @@ impl Exchanges {
         let (parts, body) = request.into_parts();
         let head = request_head(&parts);
         self.up.fetch_add(head.len() as u64, Ordering::Relaxed);
-        let elsewhere = |a: &Authority| !a.host().eq_ignore_ascii_case(&self.origins.home.name);
+        let elsewhere = |a: &Authority| !self.origins.home.is_named(a.host());
         if self.http2 && parts.uri.authority().is_some_and(elsewhere) {
             // The upstream connection is to another server, and the leaf names only that
             // one: the client should not have sent this here.
