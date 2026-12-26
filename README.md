@@ -182,10 +182,7 @@ keys and values of the wrong type are ignored.
 `{"bypassHosts": ["*.example.com"]}` passes those hosts through, and
 `{"decrypt": false}` forwards every connection. `{"captureSeconds": 600}` takes the place
 of the configuration's; a shorter one deletes what it leaves out at once. A `decryptHosts`
-key there is ignored. `{"apps": ["com.example.app"]}` names the apps the proxy serves, by
-signing identifier, for a host that is shown every app's flows, as a transparent proxy is:
-`xmitm_proxy_wants_flow` answers whether to take a new flow over, which without the key is
-no. Flows handed over are served whether their app is named or not.
+key there is ignored.
 
 ### Rewriting rules
 

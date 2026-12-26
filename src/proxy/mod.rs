@@ -28,7 +28,7 @@ pub mod upstream;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -68,8 +68,6 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 const PROMPT_REFUSAL: Duration = Duration::from_secs(3);
 /// How long `stop` waits for the runtime, and for the capture writer.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-/// Where HTTP/3 servers listen, all but a few.
-const QUIC_PORT: u16 = 443;
 const RULES_FILE: &str = "rules.json";
 const BYPASS_FILE: &str = "bypassed.json";
 
@@ -301,7 +299,6 @@ pub struct ConnectionInfo {
 
 pub struct Proxy {
     shared: Arc<Shared>,
-    ctx: Arc<Ctx>,
     commands: mpsc::UnboundedSender<Command>,
     finished: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -376,32 +373,17 @@ impl Proxy {
                 kib(settings.send_buffer),
             ),
         );
-        // Reads the rules file before this returns, so that `wants` goes by it from the first
-        // flow on.
-        let ctx = Arc::new(Ctx::new(CtxParts {
-            shared: shared.clone(),
-            settings,
-            hosts,
-            authority,
-            options,
-            data_directory,
-        }));
-        let thread_ctx = ctx.clone();
+        let parts = CtxParts { shared: shared.clone(), settings, hosts, authority, options, data_directory };
+        let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("xmitm".into())
-            .spawn(move || run(runtime, thread_ctx, receiver, finished_sender))
+            .spawn(move || run(runtime, parts, receiver, thread_shared, finished_sender))
             .map_err(|e| format!("thread: {e}"))?;
-        Ok(Proxy { shared, ctx, commands, finished: Mutex::new(Some(finished)) })
+        Ok(Proxy { shared, commands, finished: Mutex::new(Some(finished)) })
     }
 
     pub(crate) fn shared_weak(&self) -> Weak<Shared> {
         Arc::downgrade(&self.shared)
-    }
-
-    /// Whether a flow is worth handing over, for a host that can leave one to the system
-    /// instead. See [`Ctx::wants`].
-    pub fn wants(&self, app: &str, udp: bool, port: u16) -> bool {
-        self.ctx.wants(app, udp, port)
     }
 
     pub fn new_flow(&self, destination: Destination) {
@@ -518,7 +500,7 @@ impl Drop for Proxy {
     }
 }
 
-/// What the context is built from.
+/// What the runtime thread builds its context from.
 struct CtxParts {
     shared: Arc<Shared>,
     settings: Settings,
@@ -530,15 +512,16 @@ struct CtxParts {
 
 fn run(
     runtime: tokio::runtime::Runtime,
-    ctx: Arc<Ctx>,
+    parts: CtxParts,
     commands: mpsc::UnboundedReceiver<Command>,
+    shared: Arc<Shared>,
     finished: std::sync::mpsc::Sender<()>,
 ) {
-    let shared = ctx.shared.clone();
     if !raise_qos() {
         shared.log(Level::Error, "could not raise the proxy's thread priority");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        let ctx = Arc::new(Ctx::new(parts));
         ctx.note_malformed_rules();
         ctx.ensure_decryption();
         runtime.block_on(dispatch(ctx, commands));
@@ -617,7 +600,6 @@ pub(crate) struct Ctx {
 }
 
 struct RuleState {
-    apps: HashSet<String>,
     excluded: HostList,
     forward_only: bool,
     capture_window: Option<Duration>,
@@ -628,7 +610,6 @@ impl RuleState {
     fn read(directory: &std::path::Path) -> RuleState {
         let rules = std::fs::read(directory.join(RULES_FILE)).map(|b| Rules::parse(&b)).unwrap_or_default();
         RuleState {
-            apps: HashSet::from_iter(rules.apps),
             excluded: HostList::new(&rules.bypass_hosts),
             forward_only: rules.forward_only,
             capture_window: rules.capture_window,
@@ -683,17 +664,6 @@ impl Ctx {
 
     fn decryption_allowed(&self) -> bool {
         self.decrypt.load(Ordering::Acquire) && !self.hosts.is_empty() && !locked(&self.rules).forward_only
-    }
-
-    /// Whether the proxy would do anything with a new flow but pass it on: it decrypts, the
-    /// flow's app is one the rules file names, and the flow is TCP or could be QUIC, which is
-    /// closed for the app to fall back to TCP. The host asks from a thread of its own, before
-    /// it takes the flow over.
-    fn wants(&self, app: &str, udp: bool, port: u16) -> bool {
-        self.authority.is_some()
-            && self.decryption_allowed()
-            && (!udp || port == QUIC_PORT)
-            && locked(&self.rules).apps.contains(app)
     }
 
     fn set_decrypt(&self, on: bool) {
@@ -777,7 +747,6 @@ impl Ctx {
     fn reload(&self) {
         let rules = RuleState::read(&self.data_directory);
         let (excluded, forward_only) = (rules.excluded.len(), rules.forward_only);
-        let apps = rules.apps.len();
         let rewriting = rules.rewriting.clone();
         *locked(&self.rules) = rules;
         self.note_malformed_rules();
@@ -795,7 +764,7 @@ impl Ctx {
         self.log(
             Level::Info,
             &format!(
-                "rules reloaded: {apps} apps named, {excluded} bypass patterns, {bypassed} hosts in the bypass table, {} rewriting rules, forwardOnly={forward_only}",
+                "rules reloaded: {excluded} bypass patterns, {bypassed} hosts in the bypass table, {} rewriting rules, forwardOnly={forward_only}",
                 rewriting.len()
             ),
         );
