@@ -144,6 +144,9 @@ pub struct Rules {
     pub forward_only: bool,
     /// `bypassHosts`: hosts never decrypted, in the decrypt list's pattern syntax.
     pub bypass_hosts: Vec<String>,
+    /// `apps`: the signing identifiers of the apps whose flows a host that sees every app's
+    /// should hand over.
+    pub apps: Vec<String>,
     /// `captureSeconds`, in place of the configuration's.
     pub capture_window: Option<Duration>,
     /// `rewriteRules`, as [`crate::proxy::rewrite::RewriteRules`] reads them.
@@ -156,6 +159,7 @@ impl Rules {
         Rules {
             forward_only: map.get("decrypt").and_then(Value::as_bool) == Some(false),
             bypass_hosts: strings(map.get("bypassHosts")),
+            apps: strings(map.get("apps")),
             capture_window: capture_window(&map),
             rewrite_rules: map.get("rewriteRules").cloned(),
         }
@@ -228,11 +232,15 @@ mod tests {
             Rules {
                 forward_only: false,
                 bypass_hosts: vec!["bank.test".into(), "*.pay.test".into()],
+                apps: Vec::new(),
                 capture_window: Some(Duration::from_secs(600)),
                 rewrite_rules: Some(Value::Array(Vec::new())),
             }
         );
         assert!(Rules::parse(br#"{"decrypt": false}"#).forward_only);
+        let apps = |json: &str| Rules::parse(json.as_bytes()).apps;
+        assert_eq!(apps(r#"{"apps": ["com.example.a", 2]}"#), vec!["com.example.a".to_string()]);
+        assert_eq!(apps(r#"{"apps": "com.example.a"}"#), Vec::<String>::new());
         // An earlier version's file: its decrypt list no longer limits anything.
         assert_eq!(Rules::parse(br#"{"decryptHosts": ["a.test"]}"#), Rules::default());
         assert_eq!(Rules::parse(b"not json"), Rules::default());

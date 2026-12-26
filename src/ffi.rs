@@ -458,6 +458,17 @@ pub unsafe extern "C" fn xmitm_proxy_free(proxy: *mut Proxy) {
 // MARK: - Flows
 
 /// # Safety
+/// `proxy` came from xmitm_proxy_start and was not freed, or is NULL; `app` is
+/// NUL-terminated or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn xmitm_proxy_wants_flow(proxy: *mut Proxy, app: *const c_char, udp: u8, port: u16) -> u8 {
+    guard(0, || {
+        let Some(proxy) = proxy.as_ref() else { return 0 };
+        u8::from(proxy.wants(&string(app).unwrap_or_default(), udp != 0, port))
+    })
+}
+
+/// # Safety
 /// `proxy` came from xmitm_proxy_start and was not freed; `host`, `address` and `app`
 /// are NUL-terminated or NULL.
 #[no_mangle]

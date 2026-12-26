@@ -215,6 +215,14 @@ void xmitm_proxy_stop(XmitmProxy *proxy);
 // Stops the proxy if needed and frees it. Report no completion afterwards.
 void xmitm_proxy_free(XmitmProxy *proxy);
 
+// For a host that sees every app's flows and can leave one to the system, as a transparent
+// proxy does: 1 when the proxy has a use for a new flow, 0 when the host should not take it
+// over. It has one while it decrypts, for the apps `apps` in rules.json names, and for none
+// without that key: their TCP flows (udp 0), and their UDP flows (udp 1) to port 443, which
+// are closed when they turn out to be QUIC. app: the app's signing identifier. port: the
+// flow's remote port. Answers at once, from any thread.
+uint8_t xmitm_proxy_wants_flow(XmitmProxy *proxy, const char *app, uint8_t udp, uint16_t port);
+
 // host: the name the app connected to, or NULL when it connected to an address.
 // address: the destination address. app: the app's signing identifier, or NULL.
 void xmitm_flow_new(XmitmProxy *proxy, uint64_t flow, const char *host, const char *address, uint16_t port,

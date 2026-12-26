@@ -1512,6 +1512,49 @@ fn bypass_hosts_are_passed_through_and_rules_reload() {
 }
 
 #[test]
+fn wants_the_flows_of_the_named_apps_while_it_decrypts() {
+    let harness = Harness::start(
+        "wants",
+        Setup {
+            authority: Some(authority(&new_ca())),
+            files: vec![("rules.json", br#"{"apps": ["com.example.a"]}"#.to_vec())],
+            ..Setup::default()
+        },
+    );
+    let proxy = &harness.proxy;
+    // Asked before the runtime has done anything: the rules were read as it started.
+    assert!(proxy.wants("com.example.a", false, 8080));
+    assert!(proxy.wants("com.example.a", true, 443), "QUIC is closed, so it has to be taken over");
+    assert!(!proxy.wants("com.example.a", true, 3478), "other UDP is only forwarded");
+    assert!(!proxy.wants("com.example.b", false, 443));
+    assert!(!proxy.wants("com.example.a.helper", false, 443), "identifiers match whole");
+    assert!(!proxy.wants("", false, 443));
+
+    std::fs::write(harness.directory.join("rules.json"), br#"{"apps": ["com.example.b"]}"#).unwrap();
+    proxy.reload();
+    wait_until(|| proxy.wants("com.example.b", false, 443));
+    assert!(!proxy.wants("com.example.a", false, 443));
+
+    proxy.set_decrypt(false);
+    wait_until(|| !proxy.wants("com.example.b", false, 443));
+    proxy.set_decrypt(true);
+    wait_until(|| proxy.wants("com.example.b", false, 443));
+
+    std::fs::write(harness.directory.join("rules.json"), b"{}").unwrap();
+    proxy.reload();
+    wait_until(|| !proxy.wants("com.example.b", false, 443));
+}
+
+#[test]
+fn wants_no_flow_without_a_ca() {
+    let harness = Harness::start(
+        "wants-no-ca",
+        Setup { files: vec![("rules.json", br#"{"apps": ["com.example.a"]}"#.to_vec())], ..Setup::default() },
+    );
+    assert!(!harness.proxy.wants("com.example.a", false, 443));
+}
+
+#[test]
 fn concurrent_uploads_arrive_whole_within_a_small_budget() {
     let port = sink_server();
     let harness = Harness::start("budget-forward", Setup { config: serde_json::json!({ "forwardInFlightKiB": 64 }), ..Setup::default() });

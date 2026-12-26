@@ -2,7 +2,7 @@
 
 A TLS-intercepting proxy for HTTPS debugging, written in Rust on
 [rustls](https://github.com/rustls/rustls) with the aws-lc-rs provider, and built as a
-static library with a C interface for iOS.
+static library with a C interface for iOS and macOS.
 
 It is made for a host that owns only the app's side of each connection, such as the
 flows of an App Proxy network extension, and runs inside that process's memory limit.
@@ -182,7 +182,10 @@ keys and values of the wrong type are ignored.
 `{"bypassHosts": ["*.example.com"]}` passes those hosts through, and
 `{"decrypt": false}` forwards every connection. `{"captureSeconds": 600}` takes the place
 of the configuration's; a shorter one deletes what it leaves out at once. A `decryptHosts`
-key there is ignored.
+key there is ignored. `{"apps": ["com.example.app"]}` names the apps the proxy serves, by
+signing identifier, for a host that is shown every app's flows, as a transparent proxy is:
+`xmitm_proxy_wants_flow` answers whether to take a new flow over, which without the key is
+no. Flows handed over are served whether their app is named or not.
 
 ### Rewriting rules
 
@@ -244,12 +247,13 @@ key there is ignored.
 ## Building
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+    aarch64-apple-darwin x86_64-apple-darwin
 ./build-xcframework.sh        # build/xmitm.xcframework
 ```
 
 aws-lc-sys compiles its C and assembly sources with `cc`; CMake is not needed. The
-library targets iOS 17 and later.
+library targets iOS 17 and macOS 14 and later.
 
 ## Testing
 
