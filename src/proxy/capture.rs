@@ -5,15 +5,18 @@
 //! `session.json`, the index files in `index/` (one record per line, for a request and its
 //! response) and the message files: `<id>.request` and `<id>.response`, each the message
 //! head followed by its body as transferred (transfer coding removed, content coding kept).
+//! A connection that is only forwarded gets a record as it opens and another with the same
+//! id once it ends, which takes the first one's place.
 //! Connections hand pieces over without waiting; one thread writes them in order, and what
 //! would push its queue past `QUEUE_LIMIT` is refused, so a slow disk truncates a body
 //! instead of holding a connection back.
 //!
 //! The session keeps the records of its last while, the window. The index is cut into
 //! segments of about a minute, and once a segment's newest record is older than the window,
-//! the segment goes with its records' messages: nothing is rewritten, and nothing is held
-//! in memory for each record. The oldest ended sessions, then the oldest segments, also go
-//! when the capture directory outgrows its `Retention`.
+//! the segment goes with its records' messages: nothing is held in memory for each record,
+//! and nothing is written again but the records of connections still open. The oldest ended
+//! sessions, then the oldest segments, also go when the capture directory outgrows its
+//! `Retention`.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
@@ -94,6 +97,8 @@ struct State {
     ended: Option<EndReason>,
     /// Keys `note_once` has seen, and when.
     noted: HashMap<String, SystemTime>,
+    /// The keys of the connections open now that are recorded, by record id.
+    open: HashMap<String, String>,
 }
 
 fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -164,6 +169,20 @@ impl CaptureSession {
         true
     }
 
+    /// Records a connection from now until the returned value is dropped. None when a
+    /// connection is recorded under `key` already, or the session is over.
+    pub fn open_connection(self: &Arc<Self>, key: String, record: Record) -> Option<OpenConnection> {
+        if !self.is_active() || !self.note_once(&key) {
+            return None;
+        }
+        locked(&self.state).open.insert(record.id.clone(), key);
+        let mut opening = record.clone();
+        opening.duration_milliseconds = None;
+        opening.flags.push(Flag::Open);
+        self.offer(Action::Record(Box::new(opening)));
+        Some(OpenConnection { session: self.clone(), record, up: 0, down: 0 })
+    }
+
     /// False once the session was stopped or writing it failed.
     pub fn is_active(&self) -> bool {
         locked(&self.state).ended.is_none()
@@ -214,6 +233,34 @@ impl CaptureSession {
         if writer.is_finished() {
             let _ = writer.join();
         }
+    }
+}
+
+/// A forwarded connection's record while the connection is open. However that ends, a stop
+/// of the proxy included, dropping this writes the record again with its duration and bytes.
+pub struct OpenConnection {
+    session: Arc<CaptureSession>,
+    record: Record,
+    /// Bytes from the app, and to it.
+    pub up: u64,
+    pub down: u64,
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        let now = SystemTime::now();
+        {
+            let mut state = locked(&self.session.state);
+            if let Some(key) = state.open.remove(&self.record.id) {
+                // Noted for as long as this record is kept, not the one it replaces.
+                state.noted.insert(key, now);
+            }
+        }
+        let mut record = self.record.clone();
+        record.request_body_bytes = self.up;
+        record.response_body_bytes = self.down;
+        record.finish(now);
+        self.session.offer(Action::Record(Box::new(record)));
     }
 }
 
@@ -412,38 +459,49 @@ impl Writer {
         }
     }
 
-    /// Deletes the segments past the window, then what the retention has no room for. An
-    /// ended session stays as it is.
+    /// Deletes the segments past the window, then what the retention has no room for, and
+    /// writes the records of connections still open again. An ended session stays as it is.
     fn delete_old(&mut self, now: SystemTime) {
         if self.summary.ended_at.is_some() {
             return;
         }
         let before = self.segments.len();
+        let mut still_open = Vec::new();
         while self
             .segments
             .front()
             .is_some_and(|s| now.duration_since(s.newest).is_ok_and(|age| age >= self.window))
         {
-            self.delete_oldest_segment();
+            still_open.append(&mut self.delete_oldest_segment());
         }
         if self.is_over_retention() && self.others > 0 {
             self.prune_others();
         }
         while self.is_over_retention() && !self.segments.is_empty() {
-            self.delete_oldest_segment();
+            still_open.append(&mut self.delete_oldest_segment());
         }
-        if self.segments.len() < before {
-            (self.log)(Level::Debug, &format!("capture: deleted {} old index files", before - self.segments.len()));
-            post(&self.notification);
+        let deleted = before - self.segments.len();
+        if deleted == 0 {
+            return;
         }
+        (self.log)(Level::Debug, &format!("capture: deleted {deleted} old index files"));
+        for (key, record) in still_open {
+            if let Err(e) = self.write_record(&record, now) {
+                return self.fail(e, now);
+            }
+            locked(&self.state).noted.insert(key, now);
+        }
+        post(&self.notification);
     }
 
     fn is_over_retention(&self) -> bool {
         locked(&self.state).bytes + self.others > self.retention.bytes
     }
 
-    fn delete_oldest_segment(&mut self) {
-        let Some(segment) = self.segments.pop_front() else { return };
+    /// Returns its records of connections still open, with the keys they are noted under.
+    fn delete_oldest_segment(&mut self) -> Vec<(String, Value)> {
+        let mut still_open = Vec::new();
+        let Some(segment) = self.segments.pop_front() else { return still_open };
         if self.segments.is_empty() {
             self.index = None;
         }
@@ -456,11 +514,16 @@ impl Writer {
                 for name in message_names(&record).into_iter().flatten() {
                     let _ = std::fs::remove_file(self.directory.join(name));
                 }
+                let key = record.get("id").and_then(Value::as_str).and_then(|id| locked(&self.state).open.get(id).cloned());
+                if let Some(key) = key {
+                    still_open.push((key, record));
+                }
             }
         }
         let mut state = locked(&self.state);
         state.bytes = state.bytes.saturating_sub(segment.bytes);
         state.noted.retain(|_, at| *at > segment.newest);
+        still_open
     }
 
     /// Deletes the oldest ended sessions under `root` until everything fits the retention.
@@ -550,7 +613,8 @@ fn post(name: &Option<CString>) {
 
 // MARK: - Records
 
-/// One line of an index file: a request and its response, or a connection.
+/// One line of an index file: a request and its response, or a connection. Of two with the
+/// same id, the later one holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub id: String,
@@ -620,15 +684,19 @@ pub enum Flag {
     /// A connection record: the server asked for a client certificate and failed the
     /// handshake without one, so the host's connections are passed through from now on.
     ClientCertificateRequired,
-    /// A connection record: neither TLS nor HTTP, forwarded as it was. Written when the
-    /// connection ends, with its bytes in the body counts.
+    /// A connection record: neither TLS nor HTTP, forwarded as it was. Written as the
+    /// connection opens and when it ends, then with its bytes in the body counts.
     NotHttp,
     /// A connection record: the server spoke first (SMTP, FTP, IMAP), so the connection
-    /// was forwarded without waiting for the app. Written when it ends, as `NotHttp` is.
+    /// was forwarded without waiting for the app. Written twice, as `NotHttp` is.
     ServerFirst,
-    /// A connection record: a UDP flow, forwarded datagram by datagram. Written when it
-    /// ends, once per far end in a capture session, with that far end's bytes.
+    /// A connection record: a UDP flow, forwarded datagram by datagram. Written twice, as
+    /// `NotHttp` is, once per far end in a capture session, with that far end's bytes.
     Udp,
+    /// The connection was open when this was written: its bytes and duration come with a
+    /// second record of the same id, without this flag. There is none if the process was
+    /// killed first.
+    Open,
     /// A connection record: QUIC, which the proxy closes so that the app falls back to
     /// TCP. Written once per host in a capture session.
     Quic,
@@ -652,6 +720,7 @@ impl Flag {
             Flag::NotHttp => "notHTTP",
             Flag::ServerFirst => "serverFirst",
             Flag::Udp => "udp",
+            Flag::Open => "open",
             Flag::Quic => "quic",
         }
     }
@@ -1426,6 +1495,61 @@ mod tests {
         }
         assert_eq!(contents(&root.join(&session.id)), (vec![], vec![]));
         session.stop(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The last record of the session's index.
+    fn last_record(directory: &Path) -> Value {
+        let index = directory.join(INDEX_DIRECTORY);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(index).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        let text = std::fs::read_to_string(files.last().unwrap()).unwrap();
+        serde_json::from_str(text.lines().last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_record_of_an_open_connection_outlasts_the_window() {
+        let root = scratch_root("the_record_of_an_open_connection_outlasts_the_window");
+        let window = Duration::from_secs(1);
+        let session = CaptureSession::start(&root, window, Retention::default(), None, quiet()).unwrap();
+        let directory = root.join(&session.id);
+        let record = |id| Assembler::new(id, "s.test".into()).connection_record(Flag::NotHttp, SystemTime::now(), SystemTime::now());
+        let mut connection = session.open_connection("s.test:1".into(), record(1)).unwrap();
+        assert!(session.open_connection("s.test:1".into(), record(2)).is_none(), "one is recorded already");
+        // Longer than the window twice over: in a new file each time, and still noted.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.join(INDEX_DIRECTORY).join("000003.jsonl").exists() {
+            assert!(Instant::now() < deadline, "{:?}", contents(&directory));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(session.open_connection("s.test:1".into(), record(3)).is_none());
+        assert_eq!(contents(&directory).0, ["1-connection"]);
+        assert_eq!(last_record(&directory)["flags"], json!(["notHTTP", "open"]));
+
+        (connection.up, connection.down) = (5, 7);
+        drop(connection);
+        session.set_window(Duration::from_secs(600));
+        session.stop(Duration::from_secs(2));
+        let ended = last_record(&directory);
+        assert_eq!((&ended["id"], &ended["flags"]), (&json!("1-connection"), &json!(["notHTTP"])));
+        assert_eq!((&ended["requestBodyBytes"], &ended["responseBodyBytes"]), (&json!(5), &json!(7)));
+        assert!(ended["durationMilliseconds"].as_u64().unwrap() >= 2000, "{ended}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_open_connection_does_not_keep_a_full_capture_from_making_room() {
+        let root = scratch_root("an_open_connection_does_not_keep_a_full_capture_from_making_room");
+        let mut writer = writer(&root, 600, Retention { bytes: 4000, sessions: 10 });
+        locked(&writer.state).open.insert("open".into(), "key".into());
+        writer.write(Item::Record(json!({ "id": "open" })), seconds(0)).unwrap();
+        for second in 1..=8u64 {
+            exchange(&mut writer, &second.to_string(), 1000, seconds(second));
+        }
+        let (ids, _) = contents(&writer.directory);
+        assert_eq!(ids.iter().filter(|id| *id == "open").count(), 1, "{ids:?}");
+        assert!(ids.contains(&"8".to_string()) && !ids.contains(&"1".to_string()), "{ids:?}");
+        assert!(locked(&writer.state).bytes <= 4000);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -99,8 +99,11 @@ datagrams, each with its far end. Everything else happens in the library:
   arrived from the server, which splits its duration into sending, waiting and
   receiving. A slow disk truncates a body instead of holding a connection back, and no
   more than 100 MiB of a body is recorded. A host that was not decrypted gets a record of
-  its own saying why, once per reason while that record is kept. Records carry the
-  client's signing identifier.
+  its own saying why, once per reason while that record is kept. One that is only
+  forwarded, as a protocol other than TLS and HTTP is, has its record from the moment it
+  opens, flagged `open`; as it ends, a second record with the same `id` takes its place,
+  without the flag and with its bytes and duration. Records carry the client's signing
+  identifier.
 - **One session per run, holding its last while.** A proxy writes one session from start
   to stop. Records older than `captureSeconds` are deleted with their messages while it
   runs, within about a minute; a stopped session stays as it is. The index is a series

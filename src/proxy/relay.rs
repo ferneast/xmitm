@@ -201,8 +201,8 @@ async fn sniff(ctx: &Arc<Ctx>, flow: &Flow, target: &Target, engine: Arc<Engine>
     }
 }
 
-/// Forwards a connection the proxy can record nothing of, then writes a connection record
-/// with its bytes and duration, once per host, port and reason in a capture session.
+/// Forwards a connection the proxy can record nothing of but that it is there, its bytes and
+/// its duration: once per host, port and reason in a capture session.
 async fn forward_unrecorded(ctx: &Ctx, flow: &Flow, target: &Target, stream: TcpStream, start: Start, flag: Flag) {
     let reason = if flag == Flag::ServerFirst {
         ctx.shared.stats().server_first += 1;
@@ -212,18 +212,15 @@ async fn forward_unrecorded(ctx: &Ctx, flow: &Flow, target: &Target, stream: Tcp
         "notHTTP"
     };
     ctx.log(Level::Debug, &format!("flow #{} {}:{} forwarded: {reason}", flow.id, target.host, target.port));
-    let graceful = forward(ctx, flow, stream, start, None).await;
     if let Some(capture) = ctx.capture_for_record() {
-        if capture.note_once(&format!("{reason} {}:{}", target.host, target.port)) {
-            let (up, down) = ctx.shared.flows().get(&flow.id).map_or((0, 0), |slot| (slot.up, slot.down));
-            let mut assembler = assembler_for(target, &target.host, "tcp");
-            assembler.protocol = "tcp".into();
-            let mut record = assembler.connection_record(flag, target.started_at, SystemTime::now());
-            record.request_body_bytes = up;
-            record.response_body_bytes = down;
-            capture.offer(Action::Record(Box::new(record)));
+        let mut assembler = assembler_for(target, &target.host, "tcp");
+        assembler.protocol = "tcp".into();
+        let record = assembler.connection_record(flag, target.started_at, SystemTime::now());
+        if let Some(connection) = capture.open_connection(format!("{reason} {}:{}", target.host, target.port), record) {
+            ctx.shared.record_until_closed(flow.id, connection);
         }
     }
+    let graceful = forward(ctx, flow, stream, start, None).await;
     close(ctx, flow, graceful);
 }
 

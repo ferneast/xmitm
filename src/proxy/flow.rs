@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
 use crate::proxy::budget::{Held, ReadPacer};
+use crate::proxy::capture::OpenConnection;
 use crate::proxy::host::{Close, Datagram, WriteBuffer};
 use crate::proxy::{Ctx, Shared};
 
@@ -107,6 +108,8 @@ pub struct Slot {
     pub down: u64,
     /// When either side last carried data.
     pub last_active: Instant,
+    /// The capture's record of a connection that is only forwarded.
+    connection: Option<Box<OpenConnection>>,
 }
 
 /// A read the host has not completed, and the budget reserved for it, if still held.
@@ -129,7 +132,17 @@ impl Slot {
             up: 0,
             down: 0,
             last_active: now,
+            connection: None,
         }
+    }
+
+    /// The flow is closed: completes its record, if it has one.
+    fn finish(mut self) -> Kind {
+        if let Some(connection) = self.connection.as_mut() {
+            connection.up = self.up;
+            connection.down = self.down;
+        }
+        self.kind
     }
 }
 
@@ -195,8 +208,8 @@ impl Shared {
             }
             return;
         }
-        let removed = self.flows().remove(&flow).map(|slot| slot.kind);
-        if let Some(kind) = removed {
+        let removed = self.flows().remove(&flow);
+        if let Some(kind) = removed.map(Slot::finish) {
             let mut stats = self.stats();
             if kind == Kind::Udp {
                 stats.udp_active -= 1;
@@ -211,6 +224,13 @@ impl Shared {
     pub(crate) fn set_kind(&self, flow: u64, kind: Kind) {
         if let Some(slot) = self.flows().get_mut(&flow) {
             slot.kind = kind;
+        }
+    }
+
+    /// Has the record completed as the flow closes, at once if it has closed already.
+    pub(crate) fn record_until_closed(&self, flow: u64, connection: OpenConnection) {
+        if let Some(slot) = self.flows().get_mut(&flow) {
+            slot.connection = Some(Box::new(connection));
         }
     }
 

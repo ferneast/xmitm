@@ -754,7 +754,20 @@ fn assert_phase_marks(record: &Value, ordered: bool) {
     }
 }
 
+/// The session's records as a reader has them: of two with the same id, the later one, in
+/// the first one's place.
 fn records(directory: &Path) -> Vec<Value> {
+    let mut records: Vec<Value> = Vec::new();
+    for line in index_lines(directory) {
+        match records.iter_mut().find(|r| r["id"] == line["id"]) {
+            Some(record) => *record = line,
+            None => records.push(line),
+        }
+    }
+    records
+}
+
+fn index_lines(directory: &Path) -> Vec<Value> {
     let mut files: Vec<PathBuf> =
         std::fs::read_dir(directory.join("index")).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
@@ -1094,6 +1107,61 @@ fn other_protocols_are_forwarded_and_recorded_once() {
     assert_eq!(records[0]["url"], format!("tcp://127.0.0.1:{port}"));
     assert_eq!(records[0]["flags"], serde_json::json!(["notHTTP"]));
     assert_eq!((records[0]["requestBodyBytes"].as_u64(), records[0]["responseBodyBytes"].as_u64()), (Some(6), Some(6)));
+}
+
+/// The session's directory while the proxy runs.
+fn running_session(harness: &Harness) -> PathBuf {
+    std::fs::read_dir(harness.directory.join("Capture")).unwrap().next().unwrap().unwrap().path()
+}
+
+#[test]
+fn a_forwarded_connection_is_recorded_while_it_is_open() {
+    let ca = new_ca();
+    let port = echo_server();
+    let harness = Harness::start("open-connection", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    let mut app = harness.open(None, port);
+    app.write_all(&[0, 1, 2, 3]).unwrap();
+    app.read_exact(&mut [0u8; 4]).unwrap();
+    let directory = running_session(&harness);
+    wait_until(|| !records(&directory).is_empty());
+    let opening = records(&directory).remove(0);
+    assert_eq!(opening["url"], format!("tcp://127.0.0.1:{port}"));
+    assert_eq!(opening["app"], "test.app");
+    assert_eq!(opening["flags"], serde_json::json!(["notHTTP", "open"]));
+    assert!(opening.get("durationMilliseconds").is_none(), "{opening}");
+
+    app.write_all(&[4, 5]).unwrap();
+    app.shutdown(Shutdown::Write).unwrap();
+    app.read_to_end(&mut Vec::new()).unwrap();
+    wait_until(|| index_lines(&directory).len() == 2);
+    let ended = records(&directory);
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!((&ended[0]["id"], &ended[0]["startedAt"]), (&opening["id"], &opening["startedAt"]));
+    assert_eq!(ended[0]["flags"], serde_json::json!(["notHTTP"]));
+    assert!(ended[0]["durationMilliseconds"].is_u64());
+    assert_eq!((ended[0]["requestBodyBytes"].as_u64(), ended[0]["responseBodyBytes"].as_u64()), (Some(6), Some(6)));
+}
+
+#[test]
+fn stopping_completes_the_records_of_connections_still_open() {
+    let ca = new_ca();
+    let (port, udp_port) = (echo_server(), udp_echo_server());
+    let harness = Harness::start("stop-while-open", Setup { authority: Some(authority(&ca)), ..Setup::default() });
+    let mut tcp = harness.open(None, port);
+    tcp.write_all(&[0, 1, 2]).unwrap();
+    tcp.read_exact(&mut [0u8; 3]).unwrap();
+    let udp = harness.open_udp(None);
+    udp.send(vec![datagram(&[1, 2, 3, 4], "127.0.0.1", udp_port)]);
+    udp.receive();
+    let directory = running_session(&harness);
+    wait_until(|| records(&directory).len() == 2);
+    let flags = |records: &[Value]| records.iter().map(|r| r["flags"].clone()).collect::<Vec<_>>();
+    assert_eq!(flags(&records(&directory)), [serde_json::json!(["notHTTP", "open"]), serde_json::json!(["udp", "open"])]);
+
+    let records = records(&harness.capture_directory());
+    assert_eq!(flags(&records), [serde_json::json!(["notHTTP"]), serde_json::json!(["udp"])]);
+    let bytes = |r: &Value| (r["requestBodyBytes"].as_u64(), r["responseBodyBytes"].as_u64());
+    assert_eq!((bytes(&records[0]), bytes(&records[1])), ((Some(3), Some(3)), (Some(4), Some(4))));
 }
 
 #[test]

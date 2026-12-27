@@ -20,7 +20,7 @@ use tokio::net::UdpSocket;
 
 use crate::proxy::attribution;
 use crate::proxy::budget::Held;
-use crate::proxy::capture::{Action, Assembler, Flag};
+use crate::proxy::capture::{Action, Assembler, Flag, OpenConnection};
 use crate::proxy::dns;
 use crate::proxy::flow;
 use crate::proxy::host::{Close, Datagram, Level};
@@ -123,14 +123,15 @@ fn assembler(destination: &UdpDestination, host: &str, port: u16, protocol: &str
 // MARK: - Forwarding
 
 /// The far ends a flow has talked to.
-#[derive(Default)]
 struct Peers {
+    /// When the flow opened.
+    started_at: SystemTime,
     /// Where datagrams to a name go, resolved once.
     resolved: HashMap<(String, u16), SocketAddr>,
     /// How each far end is known, by address.
     names: HashMap<(IpAddr, u16), Name>,
-    /// Bytes each way per far end, in the order first seen.
-    traffic: Vec<Traffic>,
+    /// In the order first seen.
+    recorded: Vec<Recorded>,
     /// The tunnel each address is reached through, 0 for none: asked of the routing table
     /// once per address, and again after a send to it failed.
     tunnels: HashMap<IpAddr, u32>,
@@ -147,24 +148,37 @@ struct Name {
     port: u16,
 }
 
-struct Traffic {
+struct Recorded {
     host: String,
     port: u16,
-    up: u64,
-    down: u64,
+    /// None when the capture session has a record of this far end already.
+    connection: Option<OpenConnection>,
 }
 
 impl Peers {
-    fn traffic(&mut self, host: &str, port: u16) -> Option<&mut Traffic> {
-        let index = match self.traffic.iter().position(|t| t.host == host && t.port == port) {
-            Some(index) => index,
-            None if self.traffic.len() < MAX_PEERS => {
-                self.traffic.push(Traffic { host: host.to_string(), port, up: 0, down: 0 });
-                self.traffic.len() - 1
+    fn new(started_at: SystemTime) -> Peers {
+        Peers {
+            started_at,
+            resolved: HashMap::new(),
+            names: HashMap::new(),
+            recorded: Vec::new(),
+            tunnels: HashMap::new(),
+            bound: 0,
+        }
+    }
+
+    /// The far end's record, begun with its first datagram; None when it has none.
+    fn record(&mut self, ctx: &Ctx, destination: &UdpDestination, name: &Name) -> Option<&mut OpenConnection> {
+        let known = self.recorded.iter().position(|r| r.host == name.shown && r.port == name.port);
+        let index = known.unwrap_or(self.recorded.len());
+        if known.is_none() {
+            if index >= MAX_PEERS {
+                return None;
             }
-            None => return None,
-        };
-        self.traffic.get_mut(index)
+            let connection = open_record(ctx, destination, name, index, self.started_at);
+            self.recorded.push(Recorded { host: name.shown.clone(), port: name.port, connection });
+        }
+        self.recorded[index].connection.as_mut()
     }
 
     /// Remembers what `address` is called, so that replies from it are handed over under the
@@ -207,7 +221,7 @@ async fn forward(ctx: &Ctx, destination: &UdpDestination, first: Vec<(Datagram, 
         }
         slot.port = first[0].0.port;
     }
-    let peers = Mutex::new(Peers::default());
+    let peers = Mutex::new(Peers::new(started_at));
     let how = tokio::select! {
         result = upload(ctx, destination, &socket, &peers, first) => match result {
             Ok(()) => Close::Normal,
@@ -216,7 +230,7 @@ async fn forward(ctx: &Ctx, destination: &UdpDestination, first: Vec<(Datagram, 
                 Close::Error
             }
         },
-        result = download(ctx, id, &socket, &peers) => {
+        result = download(ctx, destination, &socket, &peers) => {
             if let Err(e) = result {
                 ctx.log(Level::Debug, &format!("flow #{id} delivery failed: {e}"));
             }
@@ -227,7 +241,8 @@ async fn forward(ctx: &Ctx, destination: &UdpDestination, first: Vec<(Datagram, 
             Close::Normal
         },
     };
-    record(ctx, destination, &locked(&peers), started_at);
+    // Completes the records.
+    drop(peers);
     close(ctx, id, how);
 }
 
@@ -293,8 +308,8 @@ async fn send(ctx: &Ctx, destination: &UdpDestination, socket: &UdpSocket, peers
                 stats.bytes_up += length as u64;
             }
             ctx.shared.count(id, length, 0);
-            if let Some(traffic) = locked(peers).traffic(&name.shown, name.port) {
-                traffic.up += length as u64;
+            if let Some(connection) = locked(peers).record(ctx, destination, &name) {
+                connection.up += length as u64;
             }
         }
         Err(e) => {
@@ -410,7 +425,8 @@ fn unmapped(address: SocketAddr) -> SocketAddr {
 }
 
 /// Far end to app. Fails only when the host cannot deliver, which means the flow is gone.
-async fn download(ctx: &Ctx, id: u64, socket: &UdpSocket, peers: &Mutex<Peers>) -> io::Result<()> {
+async fn download(ctx: &Ctx, destination: &UdpDestination, socket: &UdpSocket, peers: &Mutex<Peers>) -> io::Result<()> {
+    let id = destination.id;
     loop {
         socket.readable().await?;
         let mut batch = Vec::new();
@@ -433,8 +449,8 @@ async fn download(ctx: &Ctx, id: u64, socket: &UdpSocket, peers: &Mutex<Peers>) 
             let name = {
                 let mut peers = locked(peers);
                 let name = peers.named(unmapped(from));
-                if let Some(traffic) = peers.traffic(&name.shown, name.port) {
-                    traffic.down += data.len() as u64;
+                if let Some(connection) = peers.record(ctx, destination, &name) {
+                    connection.down += data.len() as u64;
                 }
                 name
             };
@@ -476,22 +492,17 @@ pub(super) async fn idle(ctx: &Ctx, id: u64) {
     }
 }
 
-/// One record per far end the flow talked to, once per far end in a capture session.
-fn record(ctx: &Ctx, destination: &UdpDestination, peers: &Peers, started_at: SystemTime) {
-    if peers.traffic.is_empty() {
-        return;
-    }
-    let Some(capture) = ctx.capture_for_record() else { return };
-    let now = SystemTime::now();
-    for (index, traffic) in peers.traffic.iter().enumerate() {
-        if !capture.note_once(&format!("udp {}:{}", traffic.host, traffic.port)) {
-            continue;
-        }
-        let assembler = assembler(destination, &traffic.host, traffic.port, "udp");
-        let mut record = assembler.connection_record(Flag::Udp, started_at, now);
-        record.id = format!("{}-udp-{index}", destination.id);
-        record.request_body_bytes = traffic.up;
-        record.response_body_bytes = traffic.down;
-        capture.offer(Action::Record(Box::new(record)));
-    }
+/// The record of one of the flow's far ends, once per far end in a capture session.
+fn open_record(
+    ctx: &Ctx,
+    destination: &UdpDestination,
+    name: &Name,
+    index: usize,
+    started_at: SystemTime,
+) -> Option<OpenConnection> {
+    let capture = ctx.capture_for_record()?;
+    let assembler = assembler(destination, &name.shown, name.port, "udp");
+    let mut record = assembler.connection_record(Flag::Udp, started_at, SystemTime::now());
+    record.id = format!("{}-udp-{index}", destination.id);
+    capture.open_connection(format!("udp {}:{}", name.shown, name.port), record)
 }
